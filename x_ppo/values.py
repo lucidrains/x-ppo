@@ -113,7 +113,7 @@ def resolve_grouped_mask(
 
 def combine_grouped_advantages(
     advantages: Tensor,                       # (b n g) or (b g n)
-    weights: Tensor | None = None,            # (g) - weights each group before 'sum' / callable reductions, renormalized for 'mean'
+    weights: Tensor | None = None,            # (g) - weights each group before 'sum' / 'mean' / callable reductions, renormalized for 'mean'
     normalize: bool = True,
     group_dim: int = -2,
     mask: Tensor | None = None,               # (b n)
@@ -462,7 +462,7 @@ def calc_smdp_gae(
     *,
     gamma: float | Tensor = 0.99,
     lam: float | Tensor = 0.95,
-    trace_power: float = 1.,                  # 1.: clock trace lam^tau; 0.: decision trace lam^1; (0, 1): interpolated
+    trace_power: float = 1.,                  # 1.: lam^tau clock trace; 0.: lam^1 decision trace; (0, 1): interpolated
     return_advantages: bool = True,
     **kwargs
 ) -> Tensor | GAE:
@@ -485,23 +485,37 @@ def calc_returns(
     gamma: float | Tensor = 0.99,             # () or (b)
     next_value: float | Tensor | None = None, # () or (b)
     lens: Tensor | None = None,               # (b)
-    use_accelerated: bool | None = None
+    use_accelerated: bool | None = None,
+    terminated: Tensor | None = None,         # (b n) gymnasium termination - no bootstrap, cut returns
+    truncated: Tensor | None = None           # (b n) gymnasium truncation - bootstrap, cut returns
 ) -> Tensor:                                  # (b n)
+    bootstrap_masks = None
+
+    if exists(terminated) or exists(truncated):
+        if exists(masks):
+            raise ValueError('pass either `terminated` / `truncated` (gymnasium) or `masks` (low-level), not both')
+        res = dones_to_masks(terminated = terminated, truncated = truncated)
+        bootstrap_masks, masks = res if exists(truncated) else (res, res)
+
     # handle single sequence input, with no batch dimension
 
     is_single_sequence = rewards.ndim == 1
 
     if is_single_sequence:
-        rewards, masks, gamma = tree_map_tensor(
+        rewards, masks, bootstrap_masks, gamma = tree_map_tensor(
             lambda t: t[None] if t.ndim == 1 else t,
-            (rewards, masks, gamma)
+            (rewards, masks, bootstrap_masks, gamma)
         )
 
     device, dtype, seq_len = rewards.device, rewards.dtype, rewards.shape[-1]
 
     masks = default(masks, 1.)
-    masks, gamma, lens = tree_map_tensor_to_device((masks, gamma, lens), device)
+    masks, bootstrap_masks, gamma, lens = tree_map_tensor_to_device((masks, bootstrap_masks, gamma, lens), device)
     raw_masks = masks
+
+    # when gymnasium signals are given, the bootstrap gate follows ~terminated
+
+    gate_masks = default(bootstrap_masks, raw_masks)
 
     # variable length masking
 
@@ -514,14 +528,14 @@ def calc_returns(
 
     if exists(next_value) and not exists(lens):
         next_val = as_tensor(next_value, device = device, dtype = dtype)
-        next_mask = raw_masks[..., -1] if is_tensor(raw_masks) else raw_masks
+        next_mask = gate_masks[..., -1] if is_tensor(gate_masks) else gate_masks
         rewards = rewards.clone()
         rewards[..., -1] = rewards[..., -1] + gamma * next_val * next_mask
 
     elif exists(next_value) and exists(lens):
         next_val = as_tensor(next_value, device = device, dtype = dtype)
         last_idx = (lens - 1).clamp(min = 0, max = seq_len - 1)
-        last_mask = batched_index_select(raw_masks, last_idx) if is_tensor(raw_masks) else raw_masks
+        last_mask = batched_index_select(gate_masks, last_idx) if is_tensor(gate_masks) else gate_masks
         last_pos = lens_to_last_mask(lens, seq_len).type_as(rewards)
 
         rewards = rewards.clone() + pad_right_ndim_to(gamma * next_val * last_mask, 2) * last_pos
