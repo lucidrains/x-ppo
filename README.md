@@ -602,3 +602,16 @@ Pass `return_loss_breakdown = True` for the loss components - `LossBreakdown(los
     url     = {https://arxiv.org/abs/2605.10044},
 }
 ```
+
+```bibtex
+@inproceedings{zheng2025misl,
+    title   = {Can a MISL Fly? Analysis and Ingredients for Mutual Information Skill Learning},
+    author  = {Chongyi Zheng and Jens Tuyls and Joanne Peng and Benjamin Eysenbach},
+    booktitle = {International Conference on Learning Representations},
+    year    = {2025},
+    eprint  = {2412.08021},
+    archivePrefix = {arXiv},
+    primaryClass = {cs.LG},
+    url     = {https://arxiv.org/abs/2412.08021},
+}
+```

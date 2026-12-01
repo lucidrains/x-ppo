@@ -17,7 +17,9 @@
 
 Mustafaoglu, Pingali & Miikkulainen (2025) - https://arxiv.org/abs/2504.12568
 With optional CEM meta-evolution of the Delightful Policy Gradient gate temperature
-(Osband, 2026 - https://arxiv.org/abs/2603.14608).
+(Osband, 2026 - https://arxiv.org/abs/2603.14608) and optional Mutual Information
+Skill Learning via Contrastive Successor Features (MISL / CSF, Zheng et al., 2025 -
+https://arxiv.org/abs/2412.08021).
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ import random
 import shutil
 import subprocess
 import time
+from collections import deque
 from functools import lru_cache, partial
 from pathlib import Path
 
@@ -39,9 +42,10 @@ import imageio_ffmpeg
 import matplotlib
 import numpy as np
 import torch
-from einops import rearrange
+from einops import einsum, rearrange, repeat
 from PIL import Image, ImageDraw, ImageFont
 from torch import Tensor, nn
+import torch.nn.functional as F
 from torch.distributions import Categorical
 from torch.nn import Module
 from torch.optim import Adam
@@ -83,6 +87,12 @@ def exists(v):
 
 def divisible_by(num, den):
     return den > 0 and (num % den) == 0
+
+def l2norm(t: Tensor) -> Tensor:
+    return F.normalize(t, dim = -1)
+
+def z_score(t: Tensor, dim: int = -1, eps: float = 1e-8) -> Tensor:
+    return (t - t.mean(dim = dim, keepdim = True)) / (t.std(dim = dim, keepdim = True) + eps)
 
 def resolve_device(device: str | None = None) -> torch.device:
     if exists(device):
@@ -159,18 +169,179 @@ def build_mlp(in_dim: int, hidden_dim: int, out_dim: int) -> nn.Sequential:
     )
 
 class ActorCritic(Module):
-    def __init__(self, state_dim: int, action_dim: int, hidden_dim: int = 64):
+    def __init__(self, state_dim: int, action_dim: int, hidden_dim: int = 64, skill_dim: int = 0, num_critics: int = 1):
         super().__init__()
-        self.actor = build_mlp(state_dim, hidden_dim, action_dim)
-        self.critic = build_mlp(state_dim, hidden_dim, 1)
+        self.skill_dim = skill_dim
+        self.num_critics = num_critics
+        in_dim = state_dim + skill_dim
+        self.actor = build_mlp(in_dim, hidden_dim, action_dim)
+        self.critic = build_mlp(in_dim, hidden_dim, num_critics)
 
         self.actor.apply(init_orthogonal_)
         self.critic.apply(init_orthogonal_)
         init_orthogonal_(self.actor[-1], gain = 0.01)
         init_orthogonal_(self.critic[-1], gain = 1.0)
+        if skill_dim > 0:
+            with torch.no_grad():
+                self.actor[0].weight[:, state_dim:].zero_()
+                self.critic[0].weight[:, state_dim:].zero_()
 
-    def forward(self, state: Tensor) -> tuple[Tensor, Tensor]:
-        return self.actor(state), self.critic(state).squeeze(-1)
+    def forward(self, state: Tensor, skill: Tensor | None = None) -> tuple[Tensor, Tensor]:
+        if self.skill_dim > 0:
+            if not exists(skill):
+                skill = state.new_zeros((*state.shape[:-1], self.skill_dim))
+            state = torch.cat((state, skill), dim = -1)
+        values = self.critic(state)
+        return self.actor(state), (values.squeeze(-1) if self.num_critics == 1 else values)
+
+# mutual information skill learning (MISL / CSF) - Zheng, Tuyls, Peng & Eysenbach (ICLR 2025)
+
+def sample_skills(num_skills: int, dim: int, device: torch.device | None = None) -> Tensor:
+    if num_skills <= dim:
+        q, _ = torch.linalg.qr(torch.randn(dim, dim, device = device))
+        return q[:num_skills]
+
+    return l2norm(torch.randn(num_skills, dim, device = device))
+
+def repel_skills(
+    skills: Tensor,
+    num_fixed: int = 1,
+    step_size: float = 0.2,
+    steps: int = 4,
+    temperature: float = 0.25,
+) -> Tensor:
+    skills = skills.clone()
+    for _ in range(steps):
+        similarity = einsum(skills, skills, 'i d, j d -> i j').fill_diagonal_(-1e9)
+        weights = (similarity / temperature).softmax(dim = -1)
+        pushed = l2norm(skills - step_size * einsum(weights, skills, 'i j, j d -> i d'))
+        skills[num_fixed:] = pushed[num_fixed:]
+    return skills
+
+def sample_truncated_geometric(max_steps: Tensor, discount: float) -> Tensor:
+    uniform = torch.rand(max_steps.shape, device = max_steps.device)
+
+    if discount >= 1.:
+        delta = (uniform * max_steps).floor().long()
+    else:
+        log_discount = math.log(discount)
+        prob_reach = -torch.expm1(max_steps.float() * log_discount)
+        delta = (torch.log1p(-uniform * prob_reach) / log_discount).floor().long()
+
+    return delta.clamp(min = 0).minimum(max_steps - 1) + 1
+
+class MISL(Module):
+    def __init__(
+        self,
+        state_dim: int,
+        skill_dim: int = 8,
+        hidden_dim: int = 128,
+        temperature: float = 0.25,
+        discount: float = 0.99,
+        num_negatives: int = 32,
+        max_episodes: int = 128,
+        lr: float = 1e-3,
+    ):
+        super().__init__()
+        self.skill_dim = skill_dim
+        self.temperature = temperature
+        self.discount = discount
+        self.num_negatives = num_negatives
+
+        self.encoder = nn.Sequential(
+            nn.Linear(state_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, skill_dim),
+        )
+        self.encoder.apply(init_orthogonal_)
+        init_orthogonal_(self.encoder[-1], gain = 0.5)
+
+        self.optimizer = Adam(self.encoder.parameters(), lr = lr, weight_decay = 1e-4)
+        self.episodes: deque[tuple[Tensor, Tensor]] = deque(maxlen = max_episodes)
+
+    @property
+    def device(self) -> torch.device:
+        return next(self.encoder.parameters()).device
+
+    @torch.no_grad()
+    def add_rollout(self, obs: Tensor, next_obs: Tensor, done: Tensor, skills: Tensor):
+        obs, next_obs, done, skills = (
+            t.detach().cpu() for t in (obs.float(), next_obs.float(), done.bool(), skills.float())
+        )
+
+        for env_obs, env_next_obs, env_done, skill in zip(obs, next_obs, done, skills):
+            episode_ends = env_done.clone()
+            episode_ends[-1] = True
+            start = 0
+
+            for end in torch.where(episode_ends)[0].tolist():
+                if end - start + 1 >= 2:
+                    trajectory = torch.cat((env_obs[start : end + 1], env_next_obs[end : end + 1]))
+                    self.episodes.append((trajectory, skill))
+
+                start = end + 1
+
+    def forward(self, state: Tensor, future_state: Tensor, skill: Tensor, population_skills: Tensor) -> tuple[Tensor, float]:
+        delta = self.encoder(future_state) - self.encoder(state)
+        pos_logits = einsum(delta, skill, 'b d, b d -> b') / self.temperature
+
+        random_negatives = l2norm(torch.randn(self.num_negatives, self.skill_dim, device = self.device))
+        neg_skills = torch.cat((population_skills, random_negatives))
+
+        neg_logits = einsum(delta, neg_skills, 'b d, k d -> b k') / self.temperature
+        same_skill = einsum(skill, neg_skills, 'b d, k d -> b k') > 0.95
+        neg_logits = neg_logits.masked_fill(same_skill, -1e9)
+
+        logits = torch.cat((rearrange(pos_logits, 'b -> b 1'), neg_logits), dim = -1)
+        labels = torch.zeros(delta.shape[0], dtype = torch.long, device = self.device)
+        loss = F.cross_entropy(logits, labels)
+
+        with torch.no_grad():
+            pop_logits = logits[:, :population_skills.shape[0] + 1]
+            accuracy = (pop_logits.argmax(dim = -1) == 0).float().mean().item()
+
+        return loss, accuracy
+
+    @torch.no_grad()
+    def reward(self, obs: Tensor, next_obs: Tensor, skills: Tensor) -> Tensor:
+        self.encoder.eval()
+        delta = self.encoder(next_obs.float()) - self.encoder(obs.float())
+        return einsum(delta, skills.float(), 'b ... d, b d -> b ...')
+
+    def update(self, population_skills: Tensor, num_steps: int = 16, batch_size: int = 256) -> float:
+        if len(self.episodes) < 4:
+            return 0.
+
+        self.encoder.train()
+        episodes = list(self.episodes)
+        episode_lengths = torch.tensor([traj.shape[0] - 1 for traj, _ in episodes])
+        total_accuracy = 0.
+
+        for _ in range(num_steps):
+            episode_ids = torch.multinomial(episode_lengths.float(), batch_size, replacement = True)
+            lengths = episode_lengths[episode_ids]
+            anchors = (torch.rand(batch_size) * lengths.float()).long().minimum(lengths - 1)
+            deltas = sample_truncated_geometric(lengths - anchors, self.discount)
+
+            chosen = [episodes[i] for i in episode_ids.tolist()]
+            state = torch.stack([traj[a] for (traj, _), a in zip(chosen, anchors.tolist())]).to(self.device)
+            future_state = torch.stack([traj[a + d] for (traj, _), a, d in zip(chosen, anchors.tolist(), deltas.tolist())]).to(self.device)
+            skill = torch.stack([z for _, z in chosen]).to(self.device)
+
+            loss, accuracy = self(state, future_state, skill, population_skills)
+
+            self.optimizer.zero_grad()
+            loss.backward()
+            nn.utils.clip_grad_norm_(self.encoder.parameters(), 1.)
+            self.optimizer.step()
+
+            total_accuracy += accuracy
+
+        return total_accuracy / num_steps
 
 # CEM meta-evolution of the delightful gate temperature via torch-population
 
@@ -259,13 +430,17 @@ def forward_policy(
     members: list[int] | None,
     num_agents: int,
     envs_per_agent: int | None = None,
+    skills: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
     if not pop.is_population:
-        return pop(obs)
+        return pop(obs, skills) if exists(skills) else pop(obs)
     if exists(envs_per_agent):
-        logits, values = pop(rearrange(obs, '(m e) d -> m e d', m = num_agents, e = envs_per_agent), members = members, per_individual = True)
-        return rearrange(logits, 'm e a -> (m e) a'), rearrange(values, 'm e -> (m e)')
-    return pop(obs, members = members, per_individual = True)
+        obs = rearrange(obs, '(m e) d -> m e d', m = num_agents, e = envs_per_agent)
+        args = (obs, rearrange(skills, '(m e) d -> m e d', m = num_agents, e = envs_per_agent)) if exists(skills) else (obs,)
+        logits, values = pop(*args, members = members, per_individual = True)
+        return rearrange(logits, 'm e a -> (m e) a'), rearrange(values, 'm e ... -> (m e) ...')
+    args = (obs, skills) if exists(skills) else (obs,)
+    return pop(*args, members = members, per_individual = True)
 
 def train_ppo(
     pop: Population,
@@ -288,6 +463,8 @@ def train_ppo(
     max_grad_norm: float = 0.5,
     use_delightful_gating: bool = False,
     delight_temp: float | Tensor = 1.0,
+    misl: MISL | None = None,
+    misl_weight: float = 0.0,
     max_episode_steps: int | None = None,
     seed: int = 0,
     verbose: bool = False,
@@ -296,7 +473,7 @@ def train_ppo(
     active = members if is_pop else None
     num_agents = len(members) if exists(members) else (pop.pop_size if is_pop else 1)
     if num_agents == 0:
-        return dict(policy_loss = 0., value_loss = 0., entropy = 0., steps = 0)
+        return dict(policy_loss = 0., value_loss = 0., entropy = 0., misl_acc = 0., steps = 0)
 
     total_envs = num_agents * envs_per_agent
     num_updates = max(1, math.ceil(total_steps_per_agent / (envs_per_agent * rollout_steps)))
@@ -311,11 +488,20 @@ def train_ppo(
     else:
         delight_temp_t = float(delight_temp)
 
+    dual_critic = pop.template.num_critics == 2
+    misl_active = dual_critic and exists(misl) and misl_weight > 0. and is_pop
+    if misl_active:
+        pop_skills = pop.tracked('skill')
+        agent_skills = pop_skills[active] if exists(active) else pop_skills
+        env_skills = agent_skills.repeat_interleave(envs_per_agent, dim = 0)
+    else:
+        pop_skills = agent_skills = env_skills = None
+
     pool = EnvPool(env_id, total_envs, max_episode_steps = max_episode_steps)
     obs = pool.reset(seeds = seed)
     pop.train()
 
-    last_pi = last_v = last_ent = 0.
+    last_pi = last_v = last_ent = last_misl_acc = 0.
     total_env_steps = 0
 
     for update_idx in range(num_updates):
@@ -324,21 +510,25 @@ def train_ppo(
         for _ in range(actual_steps):
             obs_t = torch.from_numpy(obs).to(device)
             with torch.no_grad():
-                logits, values = forward_policy(pop, obs_t, active, num_agents, envs_per_agent)
+                logits, values = forward_policy(pop, obs_t, active, num_agents, envs_per_agent, skills = env_skills)
                 dist = Categorical(logits = logits)
                 actions = dist.sample()
                 logprobs = dist.log_prob(actions)
 
             next_obs, final_obs, rewards, terminated, truncated = pool.step(actions.cpu().numpy())
+            final_obs_t = torch.from_numpy(final_obs).to(device)
 
-            trunc_boot = torch.zeros(total_envs, device = device)
+            trunc_boot = torch.zeros_like(values)
             if truncated.any():
                 with torch.no_grad():
-                    _, final_vals = forward_policy(pop, torch.from_numpy(final_obs).to(device), active, num_agents, envs_per_agent)
-                trunc_boot = torch.where(torch.from_numpy(truncated).to(device), final_vals, trunc_boot)
+                    _, final_vals = forward_policy(pop, final_obs_t, active, num_agents, envs_per_agent, skills = env_skills)
+                trunc_mask = torch.from_numpy(truncated).to(device)
+                if dual_critic:
+                    trunc_mask = rearrange(trunc_mask, 'b -> b 1')
+                trunc_boot = torch.where(trunc_mask, final_vals, trunc_boot)
 
             rollout.append((
-                obs_t, actions, logprobs, values,
+                obs_t, final_obs_t, actions, logprobs, values,
                 torch.from_numpy(rewards).to(device),
                 torch.from_numpy(terminated).to(device),
                 torch.from_numpy(truncated).to(device),
@@ -348,17 +538,28 @@ def train_ppo(
             total_env_steps += total_envs
 
         with torch.no_grad():
-            _, next_values = forward_policy(pop, torch.from_numpy(obs).to(device), active, num_agents, envs_per_agent)
+            _, next_values = forward_policy(pop, torch.from_numpy(obs).to(device), active, num_agents, envs_per_agent, skills = env_skills)
 
-        b_obs, b_act, b_lp, b_val, b_rew, b_term, b_trunc, b_boot = (torch.stack(col, dim = 1) for col in zip(*rollout))
+        b_obs, b_final_obs, b_act, b_lp, b_val, b_rew, b_term, b_trunc, b_boot = (torch.stack(col, dim = 1) for col in zip(*rollout))
+
+        if misl_active:
+            misl.add_rollout(b_obs, b_final_obs, b_term | b_trunc, env_skills)
+            last_misl_acc = misl.update(pop_skills)
+            misl_rewards = misl.reward(b_obs, b_final_obs, env_skills)
+            rewards = torch.stack((b_rew, misl_rewards), dim = -1)
+        elif dual_critic:
+            rewards = torch.stack((b_rew, torch.zeros_like(b_rew)), dim = -1)
+        else:
+            rewards = b_rew
 
         gae = calc_gae(
-            rewards = b_rew + gamma * b_boot,
+            rewards = rewards + gamma * b_boot,
             values = b_val,
             terminated = b_term | b_trunc,
             next_value = next_values,
             gamma = gamma,
             lam = gae_lambda,
+            group_dim = -1 if dual_critic else -2,
             return_advantages = True,
         )
 
@@ -369,7 +570,11 @@ def train_ppo(
         flat_batch = [flatten_batch(t) for t in (b_obs, b_act, b_lp, b_val, gae.returns, gae.advantages)]
         # normalize advantages per individual (never across population members)
         adv = flat_batch[-1]
-        flat_batch[-1] = (adv - adv.mean(dim = -1, keepdim = True)) / (adv.std(dim = -1, keepdim = True) + 1e-8)
+        if misl_active:
+            adv = z_score((1. - misl_weight) * z_score(adv[..., 0]) + misl_weight * z_score(adv[..., 1]))
+        else:
+            adv = z_score(adv[..., 0] if dual_critic else adv)
+        flat_batch[-1] = adv
 
         for _ in range(k_epochs):
             perm = torch.randperm(n_per_agent, device = device)
@@ -380,8 +585,9 @@ def train_ppo(
 
                 sl = (slice(None), idx) if is_pop else idx
                 mb_obs, mb_act, mb_old_lp, mb_old_val, mb_ret, mb_adv = (t[sl] for t in flat_batch)
+                mb_skills = repeat(agent_skills, 'm d -> m n d', n = idx.numel()) if exists(agent_skills) else None
 
-                logits, values = forward_policy(pop, mb_obs, active, num_agents)
+                logits, values = forward_policy(pop, mb_obs, active, num_agents, skills = mb_skills)
                 dist = Categorical(logits = logits)
 
                 pi_loss = ppo_actor_loss(
@@ -392,11 +598,10 @@ def train_ppo(
                     delight_temp = delight_temp_t,
                 ).mean(dim = -1)
 
-                v_loss = value_coef * clipped_value_loss_fn(
-                    values, mb_old_val, mb_ret,
-                    clip = value_clip,
-                    reduction = 'none',
-                ).mean(dim = -1)
+                value_losses = clipped_value_loss_fn(values, mb_old_val, mb_ret, clip = value_clip, reduction = 'none')
+                if dual_critic:
+                    value_losses = value_losses.sum(dim = -1) if misl_active else value_losses[..., 0]
+                v_loss = value_coef * value_losses.mean(dim = -1)
 
                 ent = dist.entropy()
                 # sum across active members so gradient magnitude per member is independent of K
@@ -418,7 +623,7 @@ def train_ppo(
             print(f'  pretrain [{update_idx + 1:2d}/{num_updates:2d}] steps={total_env_steps:6d} | pi_loss={last_pi:+.4f} | v_loss={last_v:.3f} | ent={last_ent:.3f}')
 
     pool.close()
-    return dict(policy_loss = last_pi, value_loss = last_v, entropy = last_ent, steps = total_env_steps)
+    return dict(policy_loss = last_pi, value_loss = last_v, entropy = last_ent, misl_acc = last_misl_acc, steps = total_env_steps)
 
 # vectorized population evaluation on paired seeds
 
@@ -430,25 +635,29 @@ def evaluate_population(
     *,
     device: torch.device,
     members: list[int] | None = None,
+    skills: Tensor | None = None,
+    misl: MISL | None = None,
     max_episode_steps: int | None = None,
-) -> tuple[Tensor, Tensor, Tensor]:
+) -> tuple[Tensor, Tensor, Tensor, Tensor | None]:
     pop.eval()
     is_pop = pop.is_population
     num_agents = len(members) if exists(members) else (pop.pop_size if is_pop else 1)
 
     envs = [make_env(env_id, max_episode_steps = max_episode_steps) for _ in range(num_agents)]
     returns = np.zeros((num_agents, len(eval_seeds)), dtype = np.float32)
+    misl_returns = np.zeros((num_agents, len(eval_seeds)), dtype = np.float32) if (exists(misl) and exists(skills)) else None
     ent_sum = np.zeros(num_agents, dtype = np.float64)
     steps = np.zeros(num_agents, dtype = np.int64)
 
     for ep, ep_seed in enumerate(eval_seeds):
         obs = np.asarray([env.reset(seed = ep_seed)[0] for env in envs], dtype = np.float32)
+        start_obs = torch.from_numpy(obs.copy()).to(device) if exists(misl_returns) else None
         active = np.ones(num_agents, dtype = bool)
         ep_ret = np.zeros(num_agents, dtype = np.float32)
 
         while active.any():
             obs_t = torch.from_numpy(obs).to(device)
-            logits = pop(obs_t, members = members, per_individual = True)[0] if is_pop else pop(obs_t[0])[0].unsqueeze(0)
+            logits, _ = forward_policy(pop, obs_t, members if is_pop else None, num_agents, skills = skills)
             actions = logits.argmax(dim = -1).cpu().numpy()
             ents = Categorical(logits = logits).entropy().cpu().numpy()
 
@@ -462,6 +671,8 @@ def evaluate_population(
                     active[i] = False
 
         returns[:, ep] = ep_ret
+        if exists(misl_returns):
+            misl_returns[:, ep] = misl.reward(start_obs, torch.from_numpy(obs).to(device), skills).cpu().numpy()
 
     for env in envs:
         env.close()
@@ -470,6 +681,7 @@ def evaluate_population(
         torch.from_numpy(returns.mean(axis = 1)).to(device),
         torch.from_numpy((ent_sum / np.maximum(steps, 1)).astype(np.float32)).to(device),
         torch.from_numpy(returns.std(axis = 1)).to(device),
+        torch.from_numpy(misl_returns.mean(axis = 1)).to(device) if exists(misl_returns) else None,
     )
 
 # evolutionary operators via torch-population
@@ -538,6 +750,14 @@ def crossover_and_branch_(
 
     if ft_slots:
         pop.track_('lineage', PPO_FT, members = ft_slots)
+
+    if pop.template.skill_dim > 0:
+        skills = pop.tracked('skill').clone()
+        parent_weight = rearrange(alpha, 'n -> n 1')
+        child_skills = l2norm(parent_weight * skills[p1] + (1. - parent_weight) * skills[p2])
+        skill_noise = torch.where(rearrange(mut_mask, 'n -> n 1'), 0.2, 0.05)
+        skills[offspring_slots] = l2norm(child_skills + skill_noise * torch.randn_like(child_skills))
+        pop.track_('skill', repel_skills(skills, num_fixed = min(1, elite_count)))
 
     expected_ft = (alpha * f1 + (1. - alpha) * f2)[ft_local] if ft_slots else torch.empty(0, device = device)
     return dict(order = order, sorted_fitness = sorted_fit, mut_slots = mut_slots, ft_slots = ft_slots, expected_ft_fitness = expected_ft)
@@ -631,6 +851,7 @@ def record_population_grid(
     diversity: float,
     video_dir: Path,
     device: torch.device,
+    skills: Tensor | None = None,
     max_episode_steps: int = 500,
     fps: int = 30,
 ) -> dict:
@@ -649,9 +870,11 @@ def record_population_grid(
     trajectories = [[(float(obs[i, 0]), float(obs[i, 1]))] for i in range(n)]
     frames, step_idx = [], 0
 
+    sorted_skills = skills[order] if exists(skills) else None
+
     while active.any() and step_idx < max_episode_steps:
         frames.append(make_grid_frame(tiles, ep_ret, ~active, sorted_fit, sorted_lin, gen, step_idx, diversity))
-        logits, _ = pop(torch.from_numpy(obs).to(device), members = order, per_individual = True)
+        logits, _ = forward_policy(pop, torch.from_numpy(obs).to(device), order, n, skills = sorted_skills)
         actions = logits.argmax(dim = -1).cpu().numpy()
 
         for i in np.flatnonzero(active):
@@ -822,9 +1045,14 @@ def main(
     meta_pop_size: int = 8,
     meta_num_elite: int = 3,
     meta_kappa: float = 1.0,
+    use_misl: bool = False,
+    misl_weight: float = 0.35,
+    misl_skill_dim: int = 8,
+    misl_temp: float = 0.25,
     out_dir: str = './epo-miikkulainen-run',
     seed: int = 42,
     record_seed: int = 4242,
+    record_video: bool = True,
     device: str | None = None,
     use_wandb: bool = False,
     wandb_project: str = 'epo-lunarlander',
@@ -859,12 +1087,19 @@ def main(
         wandb_run = wandb.init(project = wandb_project, config = config)
 
     t_start = time.perf_counter()
-    print(f'EPO (Miikkulainen) + torch-population | env={env_id} | pop={population_size} (elites={elite_count}) | device={dev}')
+    misl_tag = f' | MISL(w={misl_weight})' if use_misl else ''
+    print(f'EPO (Miikkulainen) + torch-population | env={env_id} | pop={population_size} (elites={elite_count}){misl_tag} | device={dev}')
     print(f'outputs -> {out_path.resolve()}')
 
     # 1. pre-train base policy inside a zero-overhead noop Population wrapper
-    pop = Population(ActorCritic(state_dim, action_dim, hidden_dim = hidden_dim).to(dev))
+    pop = Population(ActorCritic(
+        state_dim, action_dim,
+        hidden_dim = hidden_dim,
+        skill_dim = misl_skill_dim if use_misl else 0,
+        num_critics = 2 if use_misl else 1,
+    ).to(dev))
     opt = pop.optimizer(Adam, lr = ppo_lr, eps = 1e-5)
+    misl = MISL(state_dim, skill_dim = misl_skill_dim, temperature = misl_temp, discount = ppo_gamma).to(dev) if use_misl else None
 
     run_ppo = partial(
         train_ppo, pop, opt, env_id,
@@ -878,6 +1113,8 @@ def main(
         entropy_coef = ppo_entropy_coef,
         max_grad_norm = ppo_max_grad_norm,
         use_delightful_gating = use_delightful_gating,
+        misl = misl,
+        misl_weight = misl_weight,
         max_episode_steps = max_episode_steps,
     )
 
@@ -895,6 +1132,8 @@ def main(
     pop.populate(population_size, init = 'clone', noise_std = init_noise_std, keep_first = True)
     pop.track_('lineage', torch.full((population_size,), BASE, dtype = torch.long, device = dev))
     pop.track_('age', torch.zeros(population_size, dtype = torch.long, device = dev))
+    if exists(misl):
+        pop.track_('skill', sample_skills(population_size, misl_skill_dim, device = dev))
     print(f'\n[Phase 2] Populated P={pop.pop_size} agents via pop.populate(init="clone", noise_std={init_noise_std}).')
 
     meta_cem = MetaCEM(pop_size = meta_pop_size, num_elite = meta_num_elite, device = dev) if use_meta_evolution else None
@@ -903,11 +1142,13 @@ def main(
     snapshots: list[dict] = []
     total_steps = pretrain_stats['steps']
     best_ever = -float('inf')
+    last_misl_acc = 0.0
 
     # 3. evolutionary generations
     for gen in range(total_generations + 1):
         eval_seeds = [seed * 1000 + gen * 100 + e for e in range(eval_episodes)]
-        fitness, entropies, _ = evaluate_population(pop, env_id, eval_seeds, device = dev, max_episode_steps = max_episode_steps)
+        pop_skills = pop.tracked('skill') if exists(misl) else None
+        fitness, entropies, _, misl_fitness = evaluate_population(pop, env_id, eval_seeds, device = dev, skills = pop_skills, misl = misl, max_episode_steps = max_episode_steps)
 
         lineages = lineage_labels(pop)
         order = fitness.argsort(descending = True)
@@ -936,22 +1177,25 @@ def main(
         if exists(meta_cem):
             ms = meta_cem.stats()
             row.update(meta_temp_mean = ms['mean'], meta_temp_min = ms['min'], meta_temp_max = ms['max'], meta_cem_updates = ms['updates'])
+        if exists(misl):
+            row.update(misl_acc = last_misl_acc)
         history.append(row)
 
         meta_str = f' | temp={row["meta_temp_mean"]:.2f}' if exists(meta_cem) else ''
+        misl_str = f' | misl={100. * last_misl_acc:4.1f}%' if exists(misl) else ''
         print(
             f'gen {gen:2d}/{total_generations:2d} | best={best_ret:+7.1f} | elite={row["elite_mean_return"]:+7.1f} | '
             f'mean={row["mean_return"]:+7.1f} | min={row["min_return"]:+7.1f} | ent={row["mean_entropy"]:.3f} | '
-            f'div={diversity:.2f}{meta_str} | steps={total_steps:,} | {row["elapsed_sec"]:5.1f}s'
+            f'div={diversity:.2f}{meta_str}{misl_str} | steps={total_steps:,} | {row["elapsed_sec"]:5.1f}s'
         )
         if exists(wandb_run):
             wandb_run.log({k: v for k, v in row.items() if isinstance(v, (int, float))})
 
-        if gen in (0, total_generations) or divisible_by(gen, record_every):
+        if record_video and (gen in (0, total_generations) or divisible_by(gen, record_every)):
             snap = record_population_grid(
                 pop, fitness, lineages,
                 env_id = env_id, record_seed = record_seed, gen = gen, diversity = diversity,
-                video_dir = video_dir, device = dev, max_episode_steps = max_episode_steps,
+                video_dir = video_dir, device = dev, skills = pop_skills, max_episode_steps = max_episode_steps,
             )
             snapshots.append(snap)
             print(f'  -> recorded {snap["mp4"]} (showcase: {[round(r, 1) for r in snap["showcase_returns"]]})')
@@ -963,8 +1207,12 @@ def main(
             break
 
         # 4. evolve: rank -> keep elites -> crossover -> mutate or Lamarckian PPO fine-tune
+        selection_fitness = fitness
+        if exists(misl_fitness) and (fitness.max() - fitness.min()) < 1e-4 and misl_fitness.std() > 1e-8:
+            selection_fitness = fitness + 1e-2 * z_score(misl_fitness)
+
         evo = crossover_and_branch_(
-            pop, opt, fitness,
+            pop, opt, selection_fitness,
             elite_count = elite_count,
             mutation_prob = mutation_prob,
             frac_tournament = frac_tournament,
@@ -983,14 +1231,17 @@ def main(
                 seed = seed + (gen + 1) * 10000,
             )
             total_steps += ft_stats['steps']
+            last_misl_acc = ft_stats.get('misl_acc', last_misl_acc)
 
             if exists(meta_cem):
-                ft_fit, ft_ent, _ = evaluate_population(pop, env_id, eval_seeds, device = dev, members = ft_slots, max_episode_steps = max_episode_steps)
+                ft_skills = pop.tracked('skill')[ft_slots] if exists(misl) else None
+                ft_fit, ft_ent, _, _ = evaluate_population(pop, env_id, eval_seeds, device = dev, members = ft_slots, skills = ft_skills, max_episode_steps = max_episode_steps)
                 meta_cem.record(meta_ids, (ft_fit - evo['expected_ft_fitness']) + meta_kappa * ft_ent)
 
     # 5. held-out evaluation on unseen seeds
     heldout_seeds = [900_000 + i for i in range(final_eval_episodes)]
-    ho_mean, ho_ent, ho_std = evaluate_population(pop, env_id, heldout_seeds, device = dev, max_episode_steps = max_episode_steps)
+    heldout_skills = pop.tracked('skill') if exists(misl) else None
+    ho_mean, ho_ent, ho_std, _ = evaluate_population(pop, env_id, heldout_seeds, device = dev, skills = heldout_skills, max_episode_steps = max_episode_steps)
     ho_order = ho_mean.argsort(descending = True)
     final_lin, final_age = lineage_labels(pop), pop.tracked('age').tolist()
 
@@ -1004,11 +1255,13 @@ def main(
     plot_population_trajectories(snapshots, traj_plot)
 
     timelapse_frames = [f for snap in snapshots for f in snap['grid_frames_subsampled']]
-    tl_mp4, tl_gif = save_video_pair(timelapse_frames, video_dir, 'evolution_timelapse', fps = 24)
+    tl_mp4, tl_gif = save_video_pair(timelapse_frames, video_dir, 'evolution_timelapse', fps = 24) if timelapse_frames else (None, None)
 
     csv_cols = ['generation', 'env_steps', 'elapsed_sec', 'best_return', 'elite_mean_return', 'mean_return', 'min_return', 'mean_entropy', 'weight_diversity']
     if exists(meta_cem):
         csv_cols += ['meta_temp_mean', 'meta_temp_min', 'meta_temp_max']
+    if exists(misl):
+        csv_cols += ['misl_acc']
     csv_path = out_path / 'returns.csv'
     with open(csv_path, 'w', newline = '') as f:
         writer = csv.writer(f)
