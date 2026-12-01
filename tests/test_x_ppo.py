@@ -589,6 +589,9 @@ def test_gae_rejects_mixed_boundary_and_mask_kwargs():
     with pytest.raises(ValueError, match = 'not both'):
         calc_gae(rewards, values, done_masks = torch.ones(2, 4), truncated = torch.zeros(2, 4, dtype = torch.bool))
 
+    with pytest.raises(ValueError, match = 'not both'):
+        calc_gae(rewards, values, next_value = 1., next_values = torch.ones(2, 4))
+
 # Grouped Advantages (Host-pytorch use case)
 
 def test_grouped_advantages():
@@ -687,6 +690,152 @@ def test_calc_returns_dones_and_lens():
     assert torch.allclose(returns_padded[:, :2], returns_lens, atol = 1e-5)
     assert torch.all(returns_padded[:, 2:] == 0.)
 
+def test_calc_returns_terminated_vs_truncated():
+    rewards = torch.ones(1, 1)
+    next_value = torch.tensor([10.])
+
+    # truncated bootstraps from next_value, terminated does not (and terminated wins when both are true)
+
+    trunc = calc_returns(rewards, gamma = 0.5, next_value = next_value, truncated = torch.tensor([[True]]), use_accelerated = False)
+    assert torch.allclose(trunc, torch.tensor([[6.]]))
+
+    term = calc_returns(rewards, gamma = 0.5, next_value = next_value, terminated = torch.tensor([[True]]), use_accelerated = False)
+    assert torch.allclose(term, torch.tensor([[1.]]))
+
+    both = calc_returns(rewards, gamma = 0.5, next_value = next_value, terminated = torch.tensor([[True]]), truncated = torch.tensor([[True]]), use_accelerated = False)
+    assert torch.allclose(both, torch.tensor([[1.]]))
+
+def test_calc_returns_recurrence_cut_and_lens_bootstrap():
+    gamma = 0.5
+    rewards = torch.tensor([[1., 2., 3., 4.]])
+    terminated = torch.tensor([[False, True, False, False]])
+    truncated = torch.tensor([[False, False, False, True]])
+
+    returns = calc_returns(rewards, gamma = gamma, terminated = terminated, truncated = truncated, use_accelerated = False)
+    assert torch.allclose(returns, torch.tensor([[2., 2., 5., 4.]]))
+
+    changed = rewards.clone()
+    changed[0, 2:] += 100.
+    changed_returns = calc_returns(changed, gamma = gamma, terminated = terminated, truncated = truncated, use_accelerated = False)
+    assert torch.allclose(changed_returns[0, :2], returns[0, :2])
+
+    # with lens, next_value bootstraps on the last valid timestep when truncated, not when terminated
+
+    rewards_pad = torch.zeros(1, 5)
+    lens = torch.tensor([3])
+    next_value = torch.tensor([8.])
+
+    trunc_pad = torch.zeros(1, 5, dtype = torch.bool)
+    trunc_pad[0, 2] = True
+    ret_trunc = calc_returns(rewards_pad, gamma = 0.5, next_value = next_value, lens = lens, truncated = trunc_pad, use_accelerated = False)
+    assert torch.allclose(ret_trunc[0, :3], torch.tensor([1., 2., 4.]))
+    assert torch.allclose(ret_trunc[0, 3:], torch.zeros(2))
+
+    term_pad = torch.zeros(1, 5, dtype = torch.bool)
+    term_pad[0, 2] = True
+    ret_term = calc_returns(rewards_pad, gamma = 0.5, next_value = next_value, lens = lens, terminated = term_pad, use_accelerated = False)
+    assert torch.allclose(ret_term[0, :3], torch.zeros(3))
+
+def test_calc_returns_mid_sequence_truncation_with_next_values():
+    gamma = 0.5
+    rewards = torch.tensor([[1., 2., 3., 4.]])
+    terminated = torch.tensor([[False, False, False, False]])
+    truncated = torch.tensor([[False, True, False, False]])
+    next_values = torch.tensor([[float('nan'), 10., float('nan'), 8.]])
+
+    # step 1 is truncated -> bootstraps 0.5 * 10 = 5, step 0 = 1 + 0.5 * (2 + 5) = 4.5
+    # step 3 is rollout end -> bootstraps 0.5 * 8 = 4, step 2 = 3 + 0.5 * (4 + 4) = 7.0
+    # NaNs at non-boundary positions do not leak
+
+    returns = calc_returns(rewards, gamma = gamma, next_values = next_values, terminated = terminated, truncated = truncated, use_accelerated = False)
+    assert torch.isfinite(returns).all()
+    assert torch.allclose(returns, torch.tensor([[4.5, 7., 7., 8.]]))
+
+    # matches low-level masks / done_masks from dones_to_masks
+
+    masks, done_masks = dones_to_masks(terminated, truncated)
+    manual = calc_returns(rewards, masks = masks, done_masks = done_masks, gamma = gamma, next_values = next_values, use_accelerated = False)
+    assert torch.allclose(returns, manual)
+
+    # matches calc_gae with lam = 1, finite_time = False when next_values carries values[t+1] on continuing steps
+
+    values = torch.randn_like(rewards)
+    gae_next_values = torch.cat((values[:, 1:], torch.tensor([[8.]])), dim = -1)
+    gae_next_values[0, 1] = 10.
+
+    expected = calc_gae(
+        rewards, values, gamma = gamma, lam = 1.0,
+        next_values = gae_next_values, terminated = terminated, truncated = truncated,
+        finite_time = False, use_accelerated = False
+    )
+    assert torch.allclose(returns, expected, atol = 1e-5)
+
+@param('use_terminated', (False, True))
+@param('use_truncated', (False, True))
+def test_calc_returns_boundary_kwargs_match_gae(use_terminated, use_truncated):
+    torch.manual_seed(0)
+    b, t = 2, 6
+    rewards = torch.randn(b, t)
+    next_value = torch.randn(b)
+    lens = torch.tensor([4, 6])
+
+    terminated = torch.zeros(b, t, dtype = torch.bool)
+    truncated = torch.zeros(b, t, dtype = torch.bool)
+
+    if use_terminated:
+        terminated[0, 1] = True
+        terminated[1, 5] = True
+
+    if use_truncated:
+        truncated[0, 3] = True
+        truncated[1, 2] = True
+
+    term_arg = terminated if use_terminated else None
+    trunc_arg = truncated if use_truncated else None
+
+    returns = calc_returns(
+        rewards, gamma = 0.9, next_value = next_value, lens = lens,
+        terminated = term_arg, truncated = trunc_arg, use_accelerated = False
+    )
+    expected = calc_gae(
+        rewards, torch.zeros_like(rewards), gamma = 0.9, lam = 1.0,
+        next_value = next_value, lens = lens,
+        terminated = term_arg, truncated = trunc_arg,
+        finite_time = False, use_accelerated = False
+    )
+    assert torch.allclose(returns, expected, atol = 1e-5)
+
+def test_calc_returns_single_sequence_gymnasium():
+    rewards = torch.tensor([1., 2., 3., 4.])
+    terminated = torch.tensor([False, False, False, False])
+    truncated = torch.tensor([False, True, False, False])
+    next_values = torch.tensor([0., 10., 0., 8.])
+
+    single = calc_returns(rewards, gamma = 0.5, next_values = next_values, terminated = terminated, truncated = truncated, use_accelerated = False)
+    batched = calc_returns(rewards[None], gamma = 0.5, next_values = next_values[None], terminated = terminated[None], truncated = truncated[None], use_accelerated = False)
+
+    assert single.shape == rewards.shape
+    assert torch.allclose(single, batched[0])
+
+def test_calc_returns_rejects_mixed_inputs():
+    rewards = torch.ones(1, 2)
+    flags = torch.zeros(1, 2, dtype = torch.bool)
+
+    with pytest.raises(ValueError, match = 'not both'):
+        calc_returns(rewards, masks = torch.ones(1, 2), terminated = flags)
+
+    with pytest.raises(ValueError, match = 'not both'):
+        calc_returns(rewards, masks = torch.ones(1, 2), truncated = flags)
+
+    with pytest.raises(ValueError, match = 'not both'):
+        calc_returns(rewards, done_masks = torch.ones(1, 2), terminated = flags)
+
+    with pytest.raises(ValueError, match = 'not both'):
+        calc_returns(rewards, done_masks = torch.ones(1, 2), truncated = flags)
+
+    with pytest.raises(ValueError, match = 'not both'):
+        calc_returns(rewards, next_value = 1., next_values = torch.ones(1, 2))
+
 def test_grouped_advantages_b_n_g():
     # shape (b, n, g) with group_dim = -1
     b, n, g = 2, 8, 3
@@ -721,6 +870,15 @@ def test_dones_to_masks_truncated_only():
 def test_dones_to_masks_requires_an_input():
     with pytest.raises(ValueError):
         dones_to_masks()
+
+def test_dones_to_masks_rejects_mixed_inputs():
+    flags = torch.zeros(1, 3, dtype = torch.bool)
+
+    with pytest.raises(ValueError, match = 'not both'):
+        dones_to_masks(terminated = flags, dones = flags)
+
+    with pytest.raises(ValueError, match = 'not both'):
+        dones_to_masks(truncated = flags, dones = flags)
 
 # shared value head across groups
 
@@ -941,6 +1099,11 @@ def test_value_clipping_masked_and_lens():
     assert loss_adv.ndim == 0 and loss_adv >= 0.
     loss_adv.backward()
     assert exists(values.grad)
+
+    mask = torch.ones(2, 6, dtype = torch.bool)
+    for fn in (clipped_value_loss_fn, improved_value_clipping_fn):
+        with pytest.raises(ValueError, match = 'not both'):
+            fn(values, old_values, returns, mask = mask, lens = lens)
 
 
 # single sequence, no batch dimension

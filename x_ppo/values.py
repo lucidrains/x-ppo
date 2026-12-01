@@ -16,7 +16,6 @@ from torch_einops_utils import (
     lens_to_mask,
     pad_right_at_dim,
     pad_right_ndim_to,
-    batched_index_select,
     tree_map_tensor,
     tree_map_tensor_to_device,
     masked_reduce,
@@ -60,11 +59,23 @@ def align_grouped_mask(
 
     return mask.unsqueeze(group_dim)
 
-def lens_to_last_mask(lens, max_len):
-    # (b n) one hot mask at each sequence's last valid timestep
+def lens_to_boundary_masks(
+    lens: Tensor | None,
+    seq_len: int,
+    device: torch.device
+) -> tuple[Tensor | None, Tensor, Tensor]:
+    # returns (len_mask, is_next, is_last)
+    # is_next: True where t + 1 is a valid timestep in the sequence
+    # is_last: True only at each sequence's last valid timestep
 
-    last_idx = (lens - 1).clamp(min = 0, max = max_len - 1)
-    return F.one_hot(last_idx.long(), max_len).bool()
+    if exists(lens):
+        len_mask = lens_to_mask(lens, max_len = seq_len)
+        is_next = pad_right_at_dim(len_mask[..., 1:], 1, value = False)
+        is_last = len_mask & ~is_next
+        return len_mask, is_next, is_last
+
+    is_next = torch.arange(seq_len, device = device) < (seq_len - 1)
+    return None, is_next, ~is_next
 
 class GAE(NamedTuple):
     returns: Tensor
@@ -77,21 +88,44 @@ def dones_to_masks(
     truncated: Tensor | None = None,          # (b n)
     dones: Tensor | None = None               # (b n)
 ) -> tuple[Tensor, Tensor] | Tensor:
+    if exists(dones) and (exists(terminated) or exists(truncated)):
+        raise ValueError('pass either `terminated` / `truncated` (gymnasium) or `dones`, not both')
+
     terminated = default(terminated, dones)
 
     if not exists(terminated) and not exists(truncated):
         raise ValueError('at least one of `terminated`, `truncated` or `dones` must be passed in')
 
-    if not exists(terminated):
-        terminated = torch.zeros_like(truncated, dtype = torch.bool)
+    truncated = as_tensor(truncated, dtype = torch.bool) if exists(truncated) else None
+    terminated = as_tensor(terminated, dtype = torch.bool) if exists(terminated) else torch.zeros_like(truncated, dtype = torch.bool)
 
-    term_mask = (~terminated.bool()).float()
+    term_mask = (~terminated).float()
 
     if not exists(truncated):
         return term_mask
 
-    done_mask = (~(terminated.bool() | truncated.bool())).float()
+    done_mask = (~(terminated | truncated)).float()
     return term_mask, done_mask
+
+def resolve_boundary_masks(
+    masks: Tensor | None = None,
+    done_masks: Tensor | None = None,
+    terminated: Tensor | None = None,
+    truncated: Tensor | None = None
+) -> tuple[Tensor | None, Tensor | None]:
+    # gymnasium signals (terminated / truncated) and low-level masks (masks / done_masks) are mutually exclusive
+
+    has_gym_signals = exists(terminated) or exists(truncated)
+    has_low_level_masks = exists(masks) or exists(done_masks)
+
+    if has_gym_signals and has_low_level_masks:
+        raise ValueError('pass either `terminated` / `truncated` (gymnasium) or `masks` / `done_masks` (low-level), not both')
+
+    if not has_gym_signals:
+        return masks, done_masks
+
+    boundary_masks = dones_to_masks(terminated = terminated, truncated = truncated)
+    return boundary_masks if isinstance(boundary_masks, tuple) else (boundary_masks, boundary_masks)
 
 # grouped advantages (multi-critic)
 # each reward group gets its own value network - normalize each group before combining, else reward scale dominates
@@ -113,7 +147,7 @@ def resolve_grouped_mask(
 
 def combine_grouped_advantages(
     advantages: Tensor,                       # (b n g) or (b g n)
-    weights: Tensor | None = None,            # (g) - weights each group before 'sum' / 'mean' / callable reductions, renormalized for 'mean'
+    weights: Tensor | None = None,            # (g) - weights each group before 'sum' / callable reductions, renormalized for 'mean'
     normalize: bool = True,
     group_dim: int = -2,
     mask: Tensor | None = None,               # (b n)
@@ -250,21 +284,14 @@ def calc_gae(
     if chunk_size < 1:
         raise ValueError(f'chunk_size must be >= 1, got {chunk_size}')
 
+    if exists(next_value) and exists(next_values):
+        raise ValueError('pass either `next_value` or `next_values`, not both')
+
     device, dtype = rewards.device, rewards.dtype
 
     # gymnasium signals -> masks: terminated cuts bootstrap, truncated bootstraps from final state
 
-    if exists(terminated) or exists(truncated):
-        if exists(masks) or exists(done_masks):
-            raise ValueError(
-                'pass either `terminated` / `truncated` (gymnasium) or `masks` / `done_masks` (low-level), not both'
-            )
-
-        truncated = as_tensor(truncated, dtype = torch.bool) if exists(truncated) else None
-        terminated = as_tensor(terminated, dtype = torch.bool) if exists(terminated) else torch.zeros_like(truncated, dtype = torch.bool)
-
-        masks = (~terminated).float()
-        done_masks = (~(terminated | truncated)).float() if exists(truncated) else masks
+    masks, done_masks = resolve_boundary_masks(masks, done_masks, terminated, truncated)
 
     # handle single sequence input, with no batch dimension
 
@@ -285,14 +312,12 @@ def calc_gae(
 
     if grouped:
         next_value = align_grouped_next_value(next_value, group_dim, rewards.ndim)
-
         rewards = rewards.movedim(group_dim, -2)
-        values = align_group_dim(values, group_dim)
-        next_values = align_group_dim(next_values, group_dim) if exists(next_values) else next_values
-        durations = align_group_dim(durations, group_dim) if exists(durations) else durations
 
-        masks = align_group_dim(masks, group_dim)
-        done_masks = align_group_dim(done_masks, group_dim)
+        values, next_values, durations, masks, done_masks = tuple(
+            align_group_dim(t, group_dim)
+            for t in (values, next_values, durations, masks, done_masks)
+        )
 
     seq_len = rewards.shape[-1]
 
@@ -307,19 +332,20 @@ def calc_gae(
             raise ValueError(f'sequence length ({seq_len}) must be at least chunk_size ({chunk_size})')
 
         if values.shape[-1] in (num_chunks, num_chunks + 1) and num_chunks != seq_len:
-            if values.shape[-1] == num_chunks + 1 and not exists(next_value):
+            if values.shape[-1] == num_chunks + 1 and not exists(next_value) and not exists(next_values):
                 next_value = values[..., -1]
 
             values = repeat(values[..., :num_chunks], '... c -> ... (c k)', k = chunk_size)
             seq_len = num_chunks * chunk_size
-            rewards, masks, done_masks, next_values = tuple(
-                t[..., :seq_len] if is_tensor(t) else t
-                for t in (rewards, masks, done_masks, next_values)
+            rewards, masks, done_masks, next_values = tree_map_tensor(
+                lambda t: t[..., :seq_len],
+                (rewards, masks, done_masks, next_values)
             )
 
     assert values.shape[-1] in (seq_len, seq_len + 1), f'values must have sequence length of {seq_len} or {seq_len + 1}, but received {values.shape[-1]}'
 
     has_explicit_bootstrap = exists(next_values) or exists(next_value)
+    len_mask, is_next, is_last = lens_to_boundary_masks(lens, seq_len, device)
 
     # derive next values from values if not explicitly provided
 
@@ -339,19 +365,14 @@ def calc_gae(
 
         # with variable lengths, the bootstrap value belongs at the last valid timestep, not the padded end
 
-        if exists(next_value) and exists(lens):
-            last_mask = lens_to_last_mask(lens, seq_len)
+        if exists(next_value) and exists(len_mask):
             pattern = 'b n, b g, b g n -> b g n' if grouped else 'b n, b, b n -> b n'
-            next_values = einx.where(pattern, last_mask, next_val, next_values)
+            next_values = einx.where(pattern, is_last, next_val, next_values)
 
     # variable length masking
     # with an explicit bootstrap, the last valid timestep stays unmasked, but recurrence is always cut across padding
 
-    len_mask = None
-    if exists(lens):
-        len_mask = lens_to_mask(lens, max_len = seq_len)
-        is_next = pad_right_at_dim(len_mask[..., 1:], 1, value = False)
-
+    if exists(len_mask):
         if grouped:
             len_mask = rearrange(len_mask, 'b n -> b 1 n')
             is_next = rearrange(is_next, 'b n -> b 1 n')
@@ -486,78 +507,75 @@ def calc_returns(
     next_value: float | Tensor | None = None, # () or (b)
     lens: Tensor | None = None,               # (b)
     use_accelerated: bool | None = None,
+    done_masks: Tensor | None = None,         # (b n)
+    next_values: Tensor | None = None,        # (b n)
     terminated: Tensor | None = None,         # (b n) gymnasium termination - no bootstrap, cut returns
     truncated: Tensor | None = None           # (b n) gymnasium truncation - bootstrap, cut returns
 ) -> Tensor:                                  # (b n)
-    bootstrap_masks = None
+    if exists(next_value) and exists(next_values):
+        raise ValueError('pass either `next_value` or `next_values`, not both')
 
-    if exists(terminated) or exists(truncated):
-        if exists(masks):
-            raise ValueError('pass either `terminated` / `truncated` (gymnasium) or `masks` (low-level), not both')
-        res = dones_to_masks(terminated = terminated, truncated = truncated)
-        bootstrap_masks, masks = res if exists(truncated) else (res, res)
+    masks, done_masks = resolve_boundary_masks(masks, done_masks, terminated, truncated)
 
     # handle single sequence input, with no batch dimension
 
     is_single_sequence = rewards.ndim == 1
 
     if is_single_sequence:
-        rewards, masks, bootstrap_masks, gamma = tree_map_tensor(
+        rewards, masks, done_masks, next_values, gamma = tree_map_tensor(
             lambda t: t[None] if t.ndim == 1 else t,
-            (rewards, masks, bootstrap_masks, gamma)
+            (rewards, masks, done_masks, next_values, gamma)
         )
 
     device, dtype, seq_len = rewards.device, rewards.dtype, rewards.shape[-1]
 
     masks = default(masks, 1.)
-    masks, bootstrap_masks, gamma, lens = tree_map_tensor_to_device((masks, bootstrap_masks, gamma, lens), device)
-    raw_masks = masks
+    done_masks = default(done_masks, masks)
 
-    # when gymnasium signals are given, the bootstrap gate follows ~terminated
+    masks, done_masks, next_values, gamma, lens = tree_map_tensor_to_device(
+        (masks, done_masks, next_values, gamma, lens),
+        device
+    )
 
-    gate_masks = default(bootstrap_masks, raw_masks)
+    if exists(next_values):
+        assert next_values.shape[-1] == seq_len, f'next_values must have sequence length of {seq_len}, but received {next_values.shape[-1]}'
 
-    # variable length masking
+    gamma = pad_right_ndim_to(as_tensor(gamma, device = device, dtype = dtype), rewards.ndim)
 
-    len_mask = None
-    if exists(lens):
-        len_mask = lens_to_mask(lens, max_len = seq_len)
-        masks = masks * pad_right_at_dim(len_mask[..., 1:], 1, value = False)
+    # sequence boundary masks
 
-    # bootstrap next value at each sequence's last valid timestep
-
-    if exists(next_value) and not exists(lens):
-        next_val = as_tensor(next_value, device = device, dtype = dtype)
-        next_mask = gate_masks[..., -1] if is_tensor(gate_masks) else gate_masks
-        rewards = rewards.clone()
-        rewards[..., -1] = rewards[..., -1] + gamma * next_val * next_mask
-
-    elif exists(next_value) and exists(lens):
-        next_val = as_tensor(next_value, device = device, dtype = dtype)
-        last_idx = (lens - 1).clamp(min = 0, max = seq_len - 1)
-        last_mask = batched_index_select(gate_masks, last_idx) if is_tensor(gate_masks) else gate_masks
-        last_pos = lens_to_last_mask(lens, seq_len).type_as(rewards)
-
-        rewards = rewards.clone() + pad_right_ndim_to(gamma * next_val * last_mask, 2) * last_pos
+    len_mask, is_next, is_last = lens_to_boundary_masks(lens, seq_len, device)
 
     if exists(len_mask):
         rewards = rewards.masked_fill(~len_mask, 0.)
 
+    # bootstrap next values at non-terminated boundaries
+    # `next_value` bootstraps the last valid step; `next_values` also bootstraps interior truncations
+
+    if exists(next_values) or exists(next_value):
+        if exists(next_values):
+            is_stop = is_last | (done_masks == 0.)
+            if exists(len_mask):
+                is_stop = is_stop & len_mask
+
+            bootstrap = next_values.to(dtype = dtype)
+        else:
+            is_stop = is_last
+            bootstrap = pad_right_ndim_to(as_tensor(next_value, device = device, dtype = dtype), rewards.ndim)
+
+        bootstrap_mask = as_tensor(masks * is_stop, device = device, dtype = dtype)
+        bootstrap = torch.where(bootstrap_mask == 0., 0., bootstrap)
+        rewards = rewards + gamma * bootstrap * bootstrap_mask
+
     # scan
 
-    if is_tensor(gamma):
-        gamma = pad_right_ndim_to(gamma, rewards.ndim)
-
-    gates = as_tensor(gamma * masks, device = device, dtype = dtype).expand_as(rewards)
+    gates = as_tensor(gamma * done_masks * is_next, device = device, dtype = dtype).expand_as(rewards)
     returns = reverse_assoc_scan(gates, rewards, use_accelerated)
 
     if exists(len_mask):
         returns = returns.masked_fill(~len_mask, 0.)
 
-    if is_single_sequence:
-        return returns[0]
-
-    return returns
+    return returns[0] if is_single_sequence else returns
 
 # value clipping functions
 
@@ -567,11 +585,14 @@ def resolve_value_mask(
     lens: Tensor | None,
     group_dim: int
 ) -> Tensor | None:
+    if exists(mask) and exists(lens):
+        raise ValueError('pass either `mask` or `lens`, not both')
+
     if exists(lens):
         # time is the last dimension, unless the group dimension trails it
 
         max_len = values.shape[-2] if group_dim == -1 and values.ndim > 2 else values.shape[-1]
-        mask = default(mask, lens_to_mask(lens, max_len = max_len))
+        mask = lens_to_mask(lens, max_len = max_len)
 
     # grouped values - one value head per reward group - align the mask against the group dimension
 
