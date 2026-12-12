@@ -2125,6 +2125,255 @@ def test_dagger_e2e_privileged(loss_fn):
 
     assert student_goal < goal_distance(snapshot) * 0.5, f'{student_goal=:.3f}'
 
+def test_dagger_deterministic_tensors():
+    torch.manual_seed(0)
+
+    student = nn.Sequential(nn.Linear(4, 16), nn.SiLU(), nn.Linear(16, 2))
+    teacher = nn.Sequential(nn.Linear(4, 2))
+    x = torch.randn(16, 4)
+
+    # raw-tensor student & teacher default to MSE and match explicit mse_loss
+
+    loss_default, out = DaggerDistiller(student, teacher)(x)
+    loss_mse, _ = DaggerDistiller(student, teacher, loss_fn = mse_loss)(x)
+
+    with torch.no_grad():
+        manual = F.mse_loss(student(x), teacher(x))
+
+    assert out.shape == (16, 2)
+    assert torch.allclose(loss_default, manual, atol = 1e-6)
+    assert torch.allclose(loss_mse, manual, atol = 1e-6)
+
+    # composite pytree of raw tensors works identically
+
+    comp_student = lambda s: dict(a = student(s), b = student(s) * 0.5)
+    comp_teacher = lambda s: dict(a = teacher(s), b = teacher(s) * 0.5)
+    comp_loss, comp_out = DaggerDistiller(comp_student, comp_teacher)(x)
+    assert math.isfinite(comp_loss.item()) and set(comp_out) == {'a', 'b'}
+
+    # entropy requires Distribution outputs
+
+    with pytest.raises(AssertionError, match = 'Distribution'):
+        DaggerDistiller(student, teacher, entropy_weight = 0.1)(x)
+
+    # raw-tensor teacher in env loop is never redundantly buffered or re-evaluated in train()
+
+    teacher_calls = 0
+
+    def counting_teacher(s):
+        nonlocal teacher_calls
+        teacher_calls += 1
+        return torch.zeros(s.shape[0], 1)
+
+    det_policy = nn.Linear(2, 1)
+    env = ToyVecEnv(4, 2, 1, lambda s, a: 0.9 * s + 0.1 * a)
+    distiller = DaggerDistiller(
+        det_policy,
+        counting_teacher,
+        env = env,
+        optimizer = torch.optim.Adam(det_policy.parameters(), lr = 1e-2),
+        teacher_obs_fn = lambda obs, info, step: obs,
+        loss_fn = mse_loss,
+        batch_size = 8,
+    )
+    distiller.collect(3)
+    calls_after_collect = teacher_calls
+    stats = distiller.train(epochs = 2)
+
+    assert distiller.teacher_input_buffers is None
+    assert teacher_calls == calls_after_collect
+    assert math.isfinite(stats['loss']) and stats['grad_steps'] > 0
+
+def test_dagger_vision_buffer_and_history():
+    import numpy as np
+    torch.manual_seed(0)
+
+    class FrameEnv:
+        num_envs = 4
+
+        def __init__(self):
+            self.t = np.zeros(self.num_envs, dtype = np.int64)
+            self.ep = np.arange(self.num_envs, dtype = np.int64) * 10
+
+        def _obs(self):
+            vals = (self.ep + self.t).astype(np.uint8)
+            img = np.broadcast_to(vals[:, None, None, None], (self.num_envs, 3, 4, 4)).copy()
+            prop = np.stack([self.t.astype(np.float32), self.ep.astype(np.float32)], axis = -1)
+            return dict(vision = img, proprio = prop)
+
+        def reset(self):
+            self.t[:] = 0
+            return self._obs(), {}
+
+        def step(self, actions):
+            self.t += 1
+            term = np.array([self.t[0] >= 4, self.t[1] >= 2, self.t[2] >= 4, self.t[3] >= 4], dtype = bool)
+            trunc = np.zeros(self.num_envs, dtype = bool)
+            if term.any():
+                self.ep[term] += 100
+                self.t[term] = 0
+            return self._obs(), np.zeros(self.num_envs, dtype = np.float32), term, trunc, {}
+
+    seen_windows = []
+
+    class HistoryStudent(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.net = nn.Linear(3 * (3 * 16 + 2), 2)
+
+        def forward(self, state):
+            if not self.training:
+                seen_windows.append((state['vision'].clone(), state['proprio'].clone()))
+            vis = state['vision'].float() / 255.0
+            flat = torch.cat((vis.reshape(vis.shape[0], -1), state['proprio'].reshape(vis.shape[0], -1)), dim = -1)
+            return self.net(flat)
+
+    student = HistoryStudent()
+    distiller = DaggerDistiller(
+        student,
+        lambda s: torch.zeros(s['proprio'].shape[0], 2),
+        env = FrameEnv(),
+        optimizer = torch.optim.Adam(student.parameters(), lr = 1e-2),
+        buffer_size = 16,
+        buffer_device = 'cpu',
+        history_windows = dict(vision = 3, proprio = 3),
+        batch_size = 8,
+    )
+
+    distiller.collect(3)
+
+    # uint8 image dtype preserved in CPU ring buffer at 1x frame storage
+
+    vision_bufs = [b for b in distiller.state_buffers if b.dtype == torch.uint8]
+    assert len(vision_bufs) == 1 and vision_bufs[0].shape == (16, 3, 4, 4)
+
+    # exact replicate padding at episode start & per-env reset on env 1 after step 1
+
+    assert seen_windows[0][1][:, :, 0].tolist() == [[0, 0, 0]] * 4
+    assert seen_windows[1][1][:, :, 0].tolist() == [[0, 0, 1]] * 4
+    assert seen_windows[2][1][0, :, 0].tolist() == [0, 1, 2]
+    assert seen_windows[2][1][1, :, 0].tolist() == [0, 0, 0]
+    assert seen_windows[2][0][1, :, 0, 0, 0].tolist() == [110, 110, 110]
+
+    # ring-buffer wrap-around must replicate instead of pulling overwritten predecessor
+
+    distiller.collect(2)
+    fetched = distiller._state_buf.get(torch.tensor([4]))
+    assert fetched['proprio'][0, :, 0].tolist() == [1.0, 1.0, 1.0]
+
+    # reset_env clears history cursors cleanly
+
+    distiller.reset_env()
+    distiller.collect(1)
+    assert seen_windows[-1][1][:, :, 0].tolist() == [[0, 0, 0]] * 4
+
+    # int history_windows works for single-tensor observations too
+
+    tensor_student = nn.Linear(6, 1)
+    tensor_distiller = DaggerDistiller(
+        lambda s: tensor_student(s.reshape(s.shape[0], -1)),
+        lambda s: torch.zeros(s.shape[0], 1),
+        env = ToyVecEnv(4, 2, 1, lambda s, a: s),
+        optimizer = torch.optim.Adam(tensor_student.parameters(), lr = 1e-2),
+        history_windows = 3,
+        batch_size = 8,
+    )
+    assert math.isfinite(tensor_distiller.step(collect_steps = 3, epochs = 1)['loss'])
+
+def test_dagger_beta_hooks_and_aux():
+    import numpy as np
+    torch.manual_seed(0)
+
+    class DictStepEnv:
+        num_envs = 4
+
+        def __init__(self):
+            self.recorded = []
+
+        def _obs(self):
+            return dict(
+                obs = np.zeros((self.num_envs, 2), dtype = np.float32),
+                priv = np.ones((self.num_envs, 2), dtype = np.float32),
+            )
+
+        def reset(self):
+            return self._obs(), {}
+
+        def step(self, actions):
+            self.recorded.append(torch.as_tensor(actions).detach().cpu().clone())
+            done = np.zeros(self.num_envs, dtype = bool)
+            return self._obs(), np.zeros(self.num_envs, dtype = np.float32), done, done, {}
+
+    modes = []
+
+    class AuxStudent(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.trunk = nn.Sequential(nn.Linear(2, 8), nn.SiLU())
+            self.head = nn.Linear(8, 2)
+            self.aux_head = nn.Linear(8, 2)
+
+        def forward(self, obs):
+            modes.append(self.training)
+            return self.head(self.trunk(obs))
+
+    student = AuxStudent()
+    env = DictStepEnv()
+    aug_calls, cb_calls = 0, 0
+
+    def augment_fn(x):
+        nonlocal aug_calls
+        aug_calls += 1
+        return x
+
+    def on_step():
+        nonlocal cb_calls
+        cb_calls += 1
+
+    distiller = DaggerDistiller(
+        student,
+        lambda priv: torch.full_like(priv, 2.0),
+        env = env,
+        optimizer = torch.optim.Adam(student.parameters(), lr = 1e-2),
+        student_state_fn = lambda obs, info, step: obs['obs'],
+        teacher_obs_fn = lambda obs, info, step: obs['priv'],
+        aux_obs_fn = lambda obs, info, step: obs['priv'],
+        aux_layer = 'trunk',
+        aux_loss_fn = lambda feat, target: F.mse_loss(student.aux_head(feat), target, reduction = 'none').mean(dim = -1),
+        aux_loss_weight = 0.5,
+        augment_fn = augment_fn,
+        on_train_step = on_step,
+        batch_size = 8,
+        epochs = 2,
+    )
+
+    # beta = 1.0 -> pure teacher actions, eval mode during collect, no augment
+
+    col = distiller.collect(2, beta = 1.0)
+    assert col['beta'] == 1.0 and aug_calls == 0 and modes == [False, False]
+    assert all((a == 2.0).all() for a in env.recorded)
+
+    # beta = 0.5 -> mix of teacher (2.0) and noisy student actions
+
+    distiller.collect(2, beta = 0.5, episode_level_beta = True, student_noise = 0.05)
+    mixed = torch.cat(env.recorded[2:], dim = 0)
+    assert (mixed == 2.0).any() and (mixed != 2.0).any()
+
+    # train() switches to train mode, runs augment_fn & on_train_step, and backprops aux loss
+
+    modes.clear()
+    stats = distiller.train(epochs = 2, return_loss_breakdown = True)
+    assert modes == [True] * stats['grad_steps']
+    assert aug_calls == stats['grad_steps'] and cb_calls == stats['grad_steps']
+    assert math.isfinite(stats['loss'])
+    assert stats['loss_breakdown'].aux is not None and torch.isfinite(stats['loss_breakdown'].aux)
+    assert student.aux_head.weight.grad is not None and student.aux_head.weight.grad.abs().sum() > 0
+
+    # env-free aux supervision via __call__(..., aux_target = ...)
+
+    bd, _ = distiller(dict(obs = torch.randn(8, 2), priv = torch.ones(8, 2)), return_loss_breakdown = True)
+    assert bd.aux is not None and torch.isfinite(bd.aux)
+
 @param('loss_fn', (ppo_actor_loss, spo_actor_loss, partial(spo_actor_loss, asymmetric = True), hpo_actor_loss))
 @param('per_action_dim', (False, True))
 @param('use_mask', (False, True))
