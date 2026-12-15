@@ -189,7 +189,7 @@ gae = calc_gae(rewards, values, masks = masks, weights = weights, group_dim = 1,
 
 ### horizon-split & multi-lane
 
-Per-group discount horizons (`gamma`, `lam`) and flexible advantage-vs-loss lane composition - [LoNG](https://arxiv.org/abs/2612.15247) (Yang et al.)
+Per-group discount horizons (`gamma`, `lam`) and flexible advantage-vs-loss lane composition — building on multi-horizon critics ([Horde](https://www.ifaamas.org/Proceedings/aamas2011/papers/B2_R40.pdf), [HRA](https://arxiv.org/abs/1706.04208), [RND](https://arxiv.org/abs/1810.12894), [Fedus et al.](https://arxiv.org/abs/1902.06865), [TD($\Delta$)](https://arxiv.org/abs/1905.00856)) and per-channel clipped PPO surrogates ([LoNG](https://arxiv.org/abs/2612.15247))
 
 ```python
 from x_ppo import calc_gae, grouped_actor_loss, clipped_value_loss_fn, ppo_actor_loss
@@ -232,7 +232,7 @@ hybrid_loss = grouped_actor_loss(
 critic_loss = clipped_value_loss_fn(new_values, values, gae.returns, clip = (0.5, 5.0), mask = masks, group_dim = 1)
 ```
 
-`train_horizon_split_walker.py` is an end-to-end MuJoCo `Walker2d-v5` benchmark reproducing LoNG's one-factor horizon-split ablations.
+`train_horizon_split_walker.py` is an end-to-end MuJoCo `Walker2d-v5` benchmark reproducing LoNG's one-factor horizon-split ablations, and `train_horizon_split_microgrid.py` is a self-contained 3-horizon coupled stochastic microgrid benchmark (running `python train_horizon_split_microgrid.py` compares 3-horizon split losses against single- and 2-horizon baselines side by side).
 
 ### dagger distillation
 
@@ -660,6 +660,64 @@ Pass `return_loss_breakdown = True` for the loss components - `LossBreakdown(los
     archivePrefix = {arXiv},
     primaryClass = {cs.LG},
     url     = {https://arxiv.org/abs/2412.08021},
+}
+```
+
+```bibtex
+@inproceedings{sutton2011horde,
+    title     = {Horde: A Scalable Real-time Architecture for Learning Knowledge from Unsupervised Sensorimotor Interaction},
+    author    = {Richard S. Sutton and Joseph Modayil and Michael Delp and Thomas Degris and Patrick M. Pilarski and Adam White and Doina Precup},
+    booktitle = {Proceedings of the 10th International Conference on Autonomous Agents and Multiagent Systems (AAMAS)},
+    pages     = {761--768},
+    year      = {2011},
+}
+```
+
+```bibtex
+@inproceedings{vanseijen2017hra,
+    title     = {Hybrid Reward Architecture for Reinforcement Learning},
+    author    = {Harm van Seijen and Mehdi Fatemi and Joshua Romoff and Romain Laroche and Tavian Barnes and Jeffrey Tsang},
+    booktitle = {Advances in Neural Information Processing Systems},
+    year      = {2017},
+    eprint    = {1706.04208},
+    archivePrefix = {arXiv},
+    url       = {https://arxiv.org/abs/1706.04208},
+}
+```
+
+```bibtex
+@inproceedings{burda2019rnd,
+    title     = {Exploration by Random Network Distillation},
+    author    = {Yuri Burda and Harrison Edwards and Amos Storkey and Oleg Klimov},
+    booktitle = {International Conference on Learning Representations},
+    year      = {2019},
+    eprint    = {1810.12894},
+    archivePrefix = {arXiv},
+    url       = {https://arxiv.org/abs/1810.12894},
+}
+```
+
+```bibtex
+@inproceedings{fedus2019hyperbolic,
+    title     = {Hyperbolic Discounting and Learning over Multiple Horizons},
+    author    = {William Fedus and Carles Gelada and Yoshua Bengio and Marc G. Bellemare and Hugo Larochelle},
+    booktitle = {International Conference on Machine Learning},
+    year      = {2019},
+    eprint    = {1902.06865},
+    archivePrefix = {arXiv},
+    url       = {https://arxiv.org/abs/1902.06865},
+}
+```
+
+```bibtex
+@inproceedings{romoff2019separating,
+    title     = {Separating Value Functions Across Time-Scales},
+    author    = {Joshua Romoff and Peter Henderson and Ahmed Touati and Emma Brunskill and Joelle Pineau and Yann Ollivier},
+    booktitle = {International Conference on Machine Learning},
+    year      = {2019},
+    eprint    = {1905.00856},
+    archivePrefix = {arXiv},
+    url       = {https://arxiv.org/abs/1905.00856},
 }
 ```
 
