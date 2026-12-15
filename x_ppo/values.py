@@ -1,4 +1,5 @@
 from __future__ import annotations
+from collections.abc import Sequence
 from typing import NamedTuple, Callable
 
 import torch
@@ -58,6 +59,65 @@ def align_grouped_mask(
         return mask
 
     return mask.unsqueeze(group_dim)
+
+def align_group_param(
+    param: float | Tensor | Sequence[float],
+    target_shape: tuple[int, ...],
+    group_dim: int,
+    device: torch.device,
+    dtype: torch.dtype
+) -> Tensor:
+    # scalar (), per-batch (b), per-group sequence (g), per-(batch, group) (b g), or full tensor
+
+    ndim = len(target_shape)
+    grouped = ndim > 2
+
+    if isinstance(param, (tuple, list)):
+        t = as_tensor(param, device = device, dtype = dtype)
+
+        if not grouped:
+            return pad_right_ndim_to(t, ndim)
+
+        num_groups = target_shape[-2]
+        if t.ndim != 1 or t.shape[0] != num_groups:
+            raise ValueError(f'per-group sequence parameter must have length {num_groups}, got shape {tuple(t.shape)}')
+
+        return rearrange(t, 'g -> 1 g 1')
+
+    t = as_tensor(param, device = device, dtype = dtype)
+
+    if t.ndim <= 1 or not grouped:
+        return pad_right_ndim_to(t, ndim)
+
+    if t.ndim == 2:
+        if group_dim in (0, -ndim):
+            t = t.movedim(0, -1)
+        return pad_right_ndim_to(t, ndim)
+
+    return t.movedim(group_dim, -2)
+
+def align_group_clip(
+    clip: float | Tensor | Sequence[float] | None,
+    values: Tensor,
+    group_dim: int = -2
+) -> float | Tensor | None:
+    # broadcast per-group clip (g) along group_dim
+
+    if not isinstance(clip, (tuple, list)) and not is_tensor(clip):
+        return clip
+
+    clip_t = as_tensor(clip, device = values.device, dtype = values.dtype)
+
+    if clip_t.ndim != 1 or values.ndim < 2:
+        return clip_t
+
+    g_dim = group_dim % values.ndim
+    if clip_t.shape[0] != values.shape[g_dim]:
+        raise ValueError(f'per-group clip length ({clip_t.shape[0]}) must match group dim size ({values.shape[g_dim]})')
+
+    shape = [1] * values.ndim
+    shape[g_dim] = -1
+    return clip_t.view(*shape)
 
 def lens_to_boundary_masks(
     lens: Tensor | None,
@@ -141,36 +201,58 @@ def resolve_grouped_mask(
     # grouped advantages must first be combined into a single advantage, unless log probs are grouped in the same layout
 
     if advantages.ndim > action_log_probs.ndim:
-        raise ValueError('advantages is grouped over multiple critics - combine with `combine_grouped_advantages` first')
+        raise ValueError('advantages is grouped over multiple critics - use `combine_grouped_advantages` or `grouped_actor_loss`')
 
     return align_grouped_mask(mask, advantages.ndim, group_dim)
 
-def combine_grouped_advantages(
-    advantages: Tensor,                       # (b n g) or (b g n)
-    weights: Tensor | None = None,            # (g) - weights each group before 'sum' / callable reductions, renormalized for 'mean'
-    normalize: bool = True,
-    group_dim: int = -2,
-    mask: Tensor | None = None,               # (b n)
-    reduce: str | Callable = 'mean',          # 'sum' | 'mean' | 'max' | 'min', or callable receiving (g ...) and returning (...)
+def resolve_lane_groups(
+    num_lanes: int,
+    groups: str | Sequence[int | Sequence[int]] | None = None
+) -> tuple[tuple[int, ...], ...]:
+    if not exists(groups) or groups == 'advantage':
+        return (tuple(range(num_lanes)),)
+
+    if groups == 'loss':
+        return tuple((i,) for i in range(num_lanes))
+
+    if isinstance(groups, str):
+        raise ValueError(f'unknown combine spec {groups!r}, expected "loss", "advantage", or lane indices')
+
+    resolved = []
+    for group in groups:
+        indices = (group,) if isinstance(group, int) else tuple(group)
+        if len(indices) == 0:
+            raise ValueError('each lane group must contain at least one index')
+
+        norm_indices = []
+        for idx in indices:
+            if not isinstance(idx, int) or idx < -num_lanes or idx >= num_lanes:
+                raise IndexError(f'lane index {idx} out of range for {num_lanes} lanes')
+            norm_indices.append(idx % num_lanes)
+
+        resolved.append(tuple(norm_indices))
+
+    return tuple(resolved)
+
+def reduce_group_dim(
+    t: Tensor,
+    weights: Tensor | Sequence[float] | None = None,
+    group_dim: int = 0,
+    reduce: str | Callable = 'mean',
     eps: float = 1e-5
-) -> Tensor:                                  # (b n)
-    assert advantages.ndim >= 2, 'advantages must have at least 2 dimensions'
-
-    mask = align_grouped_mask(mask, advantages.ndim, group_dim)
-
-    if normalize:
-        adv_groups = advantages.movedim(group_dim, 0)
-        mask_groups = mask.expand_as(advantages).movedim(group_dim, 0).bool() if is_tensor(mask) else None
-        normed = z_score(adv_groups, dim = tuple(range(1, adv_groups.ndim)), mask = mask_groups, eps = eps)
-        advantages = normed.movedim(0, group_dim)
-
-    # group first
-
-    grouped = advantages.movedim(group_dim, 0)
+) -> Tensor:
+    grouped = t.movedim(group_dim, 0)
 
     weight = None
     if exists(weights):
-        weight = pad_right_ndim_to(as_tensor(weights, device = grouped.device, dtype = grouped.dtype), grouped.ndim)
+        weight = as_tensor(weights, device = grouped.device, dtype = grouped.dtype)
+        if weight.ndim != 1 or weight.shape[0] != grouped.shape[0]:
+            raise ValueError(f'weights must be 1D of length {grouped.shape[0]}, got shape {tuple(weight.shape)}')
+        weight = pad_right_ndim_to(weight, grouped.ndim)
+
+    if reduce == 'none':
+        out = grouped if not exists(weight) else grouped * weight
+        return out.movedim(0, group_dim)
 
     if callable(reduce):
         return reduce(grouped if not exists(weight) else grouped * weight)
@@ -182,9 +264,50 @@ def combine_grouped_advantages(
         return masked_reduce(grouped, mode = reduce, mask = weight, dim = 0, eps = eps)
 
     if reduce in ('max', 'min'):
-        return grouped.amax(dim = 0) if reduce == 'max' else grouped.amin(dim = 0)
+        weighted = grouped if not exists(weight) else grouped * weight
+        return weighted.amax(dim = 0) if reduce == 'max' else weighted.amin(dim = 0)
 
     raise ValueError(f'unknown reduce mode {reduce}')
+
+def combine_grouped_advantages(
+    advantages: Tensor,                                  # (b n g) or (b g n)
+    weights: Tensor | Sequence[float] | None = None,     # (g) - weights each group before 'sum' / callable reductions, renormalized for 'mean'
+    normalize: bool = True,
+    group_dim: int = -2,
+    mask: Tensor | None = None,                          # (b n) or matching advantages.shape
+    reduce: str | Callable = 'mean',                     # 'sum' | 'mean' | 'max' | 'min' | 'none' | callable receiving (g ...) and returning (...)
+    groups: Sequence[int | Sequence[int]] | None = None, # optional lane partition e.g. ((0, 1), 2, 3) -> combines within each group, returning (..., m, ...)
+    eps: float = 1e-5
+) -> Tensor:
+    assert advantages.ndim >= 2, 'advantages must have at least 2 dimensions'
+
+    mask = align_grouped_mask(mask, advantages.ndim, group_dim)
+
+    if normalize:
+        adv_groups = advantages.movedim(group_dim, 0)
+        mask_groups = mask.expand_as(advantages).movedim(group_dim, 0).bool() if is_tensor(mask) else None
+        normed = z_score(adv_groups, dim = tuple(range(1, adv_groups.ndim)), mask = mask_groups, eps = eps)
+        advantages = normed.movedim(0, group_dim)
+
+    if not exists(groups):
+        return reduce_group_dim(advantages, weights = weights, group_dim = group_dim, reduce = reduce, eps = eps)
+
+    grouped = advantages.movedim(group_dim, 0)
+    weight_t = None
+    if exists(weights):
+        weight_t = as_tensor(weights, device = grouped.device, dtype = grouped.dtype)
+        if weight_t.ndim != 1 or weight_t.shape[0] != grouped.shape[0]:
+            raise ValueError(f'weights must be 1D of length {grouped.shape[0]}, got shape {tuple(weight_t.shape)}')
+
+    lane_groups = resolve_lane_groups(grouped.shape[0], groups)
+    combined = []
+
+    for indices in lane_groups:
+        idx = list(indices)
+        sub_w = weight_t[idx] if exists(weight_t) else None
+        combined.append(reduce_group_dim(grouped[idx], weights = sub_w, group_dim = 0, reduce = reduce, eps = eps))
+
+    return torch.stack(combined, dim = 0).movedim(0, group_dim)
 
 # scans
 
@@ -230,27 +353,27 @@ def finite_time_gae_ratio(
 # generalized advantage estimation - Schulman et al.
 
 def calc_gae(
-    rewards: Tensor,                          # (b n) or (b n g)
-    values: Tensor,                           # (b n) or (b n + 1) or (b n g)
-    masks: Tensor | None = None,              # (b n)
-    gamma: float | Tensor = 0.99,             # () or (b)
-    lam: float | Tensor = 0.95,               # () or (b)
-    done_masks: Tensor | None = None,         # (b n)
-    next_value: float | Tensor | None = None, # () or (b) or (b g)
-    next_values: Tensor | None = None,        # (b n) or (b n g)
-    lens: Tensor | None = None,               # (b)
-    weights: Tensor | None = None,            # (g)
+    rewards: Tensor,                                       # (b n) or (b g n)
+    values: Tensor,                                        # (b n) or (b n + 1) or (b g n)
+    masks: Tensor | None = None,                           # (b n) or (b g n)
+    gamma: float | Tensor | Sequence[float] = 0.99,        # (), (b), per-group sequence (g), or (b g) / (1 g)
+    lam: float | Tensor | Sequence[float] = 0.95,          # (), (b), per-group sequence (g), or (b g) / (1 g)
+    done_masks: Tensor | None = None,                      # (b n) or (b g n)
+    next_value: float | Tensor | None = None,              # () or (b) or (b g)
+    next_values: Tensor | None = None,                     # (b n) or (b g n)
+    lens: Tensor | None = None,                            # (b)
+    weights: Tensor | Sequence[float] | None = None,       # (g)
     normalize_grouped: bool = True,
     group_reduce: str | Callable = 'mean',
     group_dim: int = -2,
     use_accelerated: bool | None = None,
     return_advantages: bool = False,
-    terminated: Tensor | None = None,         # (b n) gymnasium termination - no bootstrap, cut gae
-    truncated: Tensor | None = None,          # (b n) gymnasium truncation - bootstrap, cut gae
+    terminated: Tensor | None = None,                      # (b n) or (b g n) gymnasium termination - no bootstrap, cut gae
+    truncated: Tensor | None = None,                       # (b n) or (b g n) gymnasium truncation - bootstrap, cut gae
     chunk_size: int | tuple[int, ...] | list[int] = 1,
-    durations: Tensor | None = None,          # (b n) semi-markov option durations tau_k >= 1
-    trace_power: float = 1.,                  # 1.: lam^tau clock trace; 0.: lam^1 decision trace; (0, 1): interpolated
-    finite_time: bool = True                  # normalize geometric weights over the remaining rollout
+    durations: Tensor | None = None,                       # (b n) semi-markov option durations tau_k >= 1
+    trace_power: float = 1.,                               # 1.: lam^tau clock trace; 0.: lam^1 decision trace; (0, 1): interpolated
+    finite_time: bool = True                               # normalize geometric weights over the remaining rollout
 ) -> Tensor | GAE | tuple[Tensor | GAE, ...]:
     if exists(durations) and (isinstance(chunk_size, (tuple, list)) or chunk_size > 1):
         raise ValueError('`durations` (semi-markov gae) cannot be combined with `chunk_size` > 1')
@@ -387,8 +510,11 @@ def calc_gae(
         next_values = next_values.masked_fill(masks == 0., 0.)
 
     # semi-markov option durations: discount by gamma^tau and decay trace by lam^(tau ^ trace_power)
+    # discount factors and lambdas may differ across batch samples and/or reward groups (e.g. LoNG horizon-split)
 
-    base_lam = pad_right_ndim_to(as_tensor(lam, device = device, dtype = dtype), rewards.ndim)
+    gamma = align_group_param(gamma, rewards.shape, group_dim, device, dtype)
+    base_lam = align_group_param(lam, rewards.shape, group_dim, device, dtype)
+    lam = base_lam
     trace_step = 1.
 
     if exists(durations):
@@ -396,15 +522,11 @@ def calc_gae(
         if exists(len_mask):
             durations = durations.masked_fill(~len_mask, 1.)
 
-        gamma = pad_right_ndim_to(as_tensor(gamma, device = device, dtype = dtype), durations.ndim) ** durations
+        gamma = gamma ** durations
 
         if trace_power != 0.:
             trace_step = durations if trace_power == 1. else durations.pow(trace_power)
             lam = base_lam ** trace_step
-
-    # discount factors and lambdas may differ across the batch
-
-    gamma, lam = tree_map_tensor(lambda t: pad_right_ndim_to(t, rewards.ndim), (gamma, lam))
 
     delta = rewards + gamma * next_values * masks - values
 
@@ -501,17 +623,18 @@ def calc_smdp_gae(
 # returns
 
 def calc_returns(
-    rewards: Tensor,                          # (b n)
-    masks: Tensor | None = None,              # (b n)
-    gamma: float | Tensor = 0.99,             # () or (b)
-    next_value: float | Tensor | None = None, # () or (b)
-    lens: Tensor | None = None,               # (b)
+    rewards: Tensor,                                       # (b n) or (b g n)
+    masks: Tensor | None = None,                           # (b n) or (b g n)
+    gamma: float | Tensor | Sequence[float] = 0.99,        # (), (b), per-group sequence (g), or (b g) / (1 g)
+    next_value: float | Tensor | None = None,              # () or (b) or (b g)
+    lens: Tensor | None = None,                            # (b)
     use_accelerated: bool | None = None,
-    done_masks: Tensor | None = None,         # (b n)
-    next_values: Tensor | None = None,        # (b n)
-    terminated: Tensor | None = None,         # (b n) gymnasium termination - no bootstrap, cut returns
-    truncated: Tensor | None = None           # (b n) gymnasium truncation - bootstrap, cut returns
-) -> Tensor:                                  # (b n)
+    done_masks: Tensor | None = None,                      # (b n) or (b g n)
+    next_values: Tensor | None = None,                     # (b n) or (b g n)
+    terminated: Tensor | None = None,                      # (b n) or (b g n) gymnasium termination - no bootstrap, cut returns
+    truncated: Tensor | None = None,                       # (b n) or (b g n) gymnasium truncation - bootstrap, cut returns
+    group_dim: int = -2
+) -> Tensor:                                               # (b n) or (b g n)
     if exists(next_value) and exists(next_values):
         raise ValueError('pass either `next_value` or `next_values`, not both')
 
@@ -527,10 +650,21 @@ def calc_returns(
             (rewards, masks, done_masks, next_values, gamma)
         )
 
-    device, dtype, seq_len = rewards.device, rewards.dtype, rewards.shape[-1]
+    grouped = rewards.ndim > 2
 
     masks = default(masks, 1.)
     done_masks = default(done_masks, masks)
+
+    if grouped:
+        next_value = align_grouped_next_value(next_value, group_dim, rewards.ndim)
+        rewards = rewards.movedim(group_dim, -2)
+
+        next_values, masks, done_masks = tuple(
+            align_group_dim(t, group_dim)
+            for t in (next_values, masks, done_masks)
+        )
+
+    device, dtype, seq_len = rewards.device, rewards.dtype, rewards.shape[-1]
 
     masks, done_masks, next_values, gamma, lens = tree_map_tensor_to_device(
         (masks, done_masks, next_values, gamma, lens),
@@ -540,13 +674,18 @@ def calc_returns(
     if exists(next_values):
         assert next_values.shape[-1] == seq_len, f'next_values must have sequence length of {seq_len}, but received {next_values.shape[-1]}'
 
-    gamma = pad_right_ndim_to(as_tensor(gamma, device = device, dtype = dtype), rewards.ndim)
+    gamma = align_group_param(gamma, rewards.shape, group_dim, device, dtype)
 
     # sequence boundary masks
 
     len_mask, is_next, is_last = lens_to_boundary_masks(lens, seq_len, device)
 
     if exists(len_mask):
+        if grouped:
+            len_mask = rearrange(len_mask, 'b n -> b 1 n')
+            is_next = rearrange(is_next, 'b n -> b 1 n')
+            is_last = rearrange(is_last, 'b n -> b 1 n')
+
         rewards = rewards.masked_fill(~len_mask, 0.)
 
     # bootstrap next values at non-terminated boundaries
@@ -574,6 +713,9 @@ def calc_returns(
 
     if exists(len_mask):
         returns = returns.masked_fill(~len_mask, 0.)
+
+    if grouped:
+        returns = returns.movedim(-2, group_dim)
 
     return returns[0] if is_single_sequence else returns
 
@@ -604,7 +746,7 @@ def clipped_value_loss_fn(
     values: Tensor,
     old_values: Tensor | None = None,
     returns: Tensor = None,
-    clip: float | None = 0.2,
+    clip: float | Tensor | Sequence[float] | None = 0.2,
     loss_fn: Callable = F.mse_loss,
     mask: Tensor | None = None,
     lens: Tensor | None = None,
@@ -617,6 +759,7 @@ def clipped_value_loss_fn(
         loss = loss_fn(values, returns, reduction = 'none')
         return masked_reduce(loss, mode = reduction, mask = mask)
 
+    clip = align_group_clip(clip, values, group_dim)
     clipped_values = old_values + (values - old_values).clamp(-clip, clip)
 
     loss = loss_fn(values, returns, reduction = 'none')
@@ -632,7 +775,7 @@ def improved_value_clipping_fn(
     values: Tensor,
     old_values: Tensor | None = None,
     returns: Tensor = None,
-    clip: float | None = 0.2,
+    clip: float | Tensor | Sequence[float] | None = 0.2,
     loss_fn: Callable = F.mse_loss,
     scalar_values: Tensor | None = None,
     scalar_old_values: Tensor | None = None,
@@ -649,6 +792,8 @@ def improved_value_clipping_fn(
 
     scalar_values = default(scalar_values, values)
     scalar_old_values = default(scalar_old_values, old_values)
+
+    clip = align_group_clip(clip, scalar_old_values, group_dim)
 
     clipped_returns = returns.clamp(scalar_old_values - clip, scalar_old_values + clip)
 

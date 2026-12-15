@@ -14,7 +14,7 @@
 #   "memmap-replay-buffer",
 #   "moviepy",
 #   "hyper-connections",
-#   "x-evolution>=0.1.30",
+#   "x-evolution>=0.2.6",
 #   "accelerate",
 #   "wandb",
 #   "fire",
@@ -60,7 +60,7 @@ import gymnasium as gym
 
 from memmap_replay_buffer import ReplayBuffer
 
-from x_evolution import EvoStrategy
+from x_evolution import EvoStrategy, CMAEvoStrategy
 
 from x_ppo import ppo_actor_loss, calc_gae
 
@@ -563,12 +563,31 @@ def main(
     use_past_actions = True,
     actor_mlp_depth = 3,
     evo_layer_index = None,
+    partition_evo_layer = False,
+    evo_algorithm = 'cma',
     evo_every = 2,
     evo_generations = 5,
-    evo_pop_size = 64,
-    evo_noise_scale = 1e-2,
+    evo_pop_size = 24,
+    evo_noise_scale = 1e-1,
+    evo_repeats = 2,
+    evo_deterministic = True,
+    cma_covariance = 'lm',
+    cma_lora_rank = 1,
+    cma_freeze_base = False,
+    cma_mirror_sampling = False,
+    cma_awd_rate = 0.,
+    evo_checkpoint_path = './checkpoints/evo',
 ):
-    if evo_every > 0 and not exists(evo_layer_index):
+    assert evo_algorithm in ('cma', 'es'), f'evo_algorithm must be "cma" or "es", got {evo_algorithm}'
+
+    if exists(seed):
+        torch.manual_seed(seed)
+        np.random.seed(seed)
+
+    if exists(evo_layer_index):
+        partition_evo_layer = True
+
+    if evo_every > 0 and partition_evo_layer and not exists(evo_layer_index):
         evo_layer_index = actor_mlp_depth // 2
 
     accelerator = Accelerator(cpu = cpu)
@@ -578,6 +597,7 @@ def main(
         wandb.init(project = wandb_project, name = wandb_run_name, config = locals())
 
     env = gym.make(env_name, render_mode = 'rgb_array')
+    evo_env = gym.make(env_name) if evo_every > 0 else None
 
     if render:
         if clear_videos:
@@ -639,10 +659,6 @@ def main(
     if load:
         agent.load(device = device)
 
-    if exists(seed):
-        torch.manual_seed(seed)
-        np.random.seed(seed)
-
     time = 0
     num_policy_updates = 0
 
@@ -652,33 +668,66 @@ def main(
 
     if evo_every > 0:
         def evo_environment(model):
-            state, _ = env.reset()
-            state = torch.from_numpy(state).to(device)
-            cumulative_reward = 0
-            past_action = torch.zeros(num_actions).to(device)
+            was_training = model.training
+            model.eval()
+            total_reward = 0.
+            eval_seeds = torch.randint(0, int(1e6), (evo_repeats,)).tolist()
 
-            for _ in range(max_timesteps):
-                action_probs = model(state)
-                dist = Categorical(action_probs)
-                action = dist.sample()
-                next_state, reward, terminated, truncated, _ = env.step(action.item())
-                cumulative_reward += reward
-                if terminated or truncated:
-                    break
-                state = torch.from_numpy(next_state).to(device)
-                past_action = F.one_hot(action, num_classes = num_actions)
+            try:
+                for eval_seed in eval_seeds:
+                    state, _ = evo_env.reset(seed = eval_seed)
+                    state = torch.from_numpy(state).to(device)
 
-            return cumulative_reward
+                    for _ in range(max_timesteps):
+                        action_probs = model(state)
+                        if evo_deterministic:
+                            action = action_probs.argmax(dim = -1)
+                        else:
+                            action = Categorical(action_probs).sample()
 
-        evo_strategy = EvoStrategy(
-            agent.actor,
-            environment = evo_environment,
-            params_to_optimize = agent.actor.net.layers[agent.actor.evo_layer_index],
-            num_generations = evo_generations,
-            noise_population_size = evo_pop_size,
-            noise_scale = evo_noise_scale,
-            accelerator = accelerator
-        )
+                        next_state, reward, terminated, truncated, _ = evo_env.step(action.item())
+                        total_reward += float(reward)
+                        if terminated or truncated:
+                            break
+                        state = torch.from_numpy(next_state).to(device)
+            finally:
+                if was_training:
+                    model.train()
+
+            return total_reward / evo_repeats
+
+        evo_params = agent.actor.net.layers[agent.actor.evo_layer_index] if exists(agent.actor.evo_layer_index) else None
+
+        if evo_algorithm == 'cma':
+            effective_mirror = False if (not cma_freeze_base and exists(cma_lora_rank)) else cma_mirror_sampling
+            evo_strategy = CMAEvoStrategy(
+                agent.actor,
+                environment = evo_environment,
+                params_to_optimize = evo_params,
+                num_generations = evo_generations,
+                population_size = evo_pop_size,
+                noise_scale = evo_noise_scale,
+                lora_rank = cma_lora_rank,
+                freeze_base = cma_freeze_base,
+                mirror_sampling = effective_mirror,
+                covariance = cma_covariance,
+                anchored_weight_decay_rate = cma_awd_rate,
+                rollout_fixed_seed = True,
+                checkpoint_path = evo_checkpoint_path,
+                accelerator = accelerator
+            )
+        else:
+            evo_strategy = EvoStrategy(
+                agent.actor,
+                environment = evo_environment,
+                params_to_optimize = evo_params,
+                num_generations = evo_generations,
+                noise_population_size = evo_pop_size,
+                noise_scale = evo_noise_scale,
+                rollout_fixed_seed = True,
+                checkpoint_path = evo_checkpoint_path,
+                accelerator = accelerator
+            )
 
     for eps in tqdm(range(num_episodes), desc = 'episodes'):
 
@@ -754,9 +803,11 @@ def main(
                         ))
 
                     if exists(evo_strategy) and divisible_by(num_policy_updates, evo_every):
-                        for _ in range(evo_generations):
-                            evo_strategy.forward(num_generations = 1)
-                            agent.ema_actor.update()
+                        if isinstance(evo_strategy, CMAEvoStrategy):
+                            evo_strategy.reanchor_()
+
+                        evo_strategy.forward(num_generations = evo_generations)
+                        agent.ema_actor.copy_params_from_model_to_ema()
 
                 # break if done
 
@@ -777,6 +828,10 @@ def main(
 
         if divisible_by(eps, save_every):
             agent.save()
+
+    env.close()
+    if exists(evo_env):
+        evo_env.close()
 
 if __name__ == '__main__':
     fire.Fire(main)

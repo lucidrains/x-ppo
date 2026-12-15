@@ -1,11 +1,17 @@
+from collections.abc import Sequence
 from functools import wraps, partial
-from typing import NamedTuple
+from typing import Callable, NamedTuple
 
 import torch
-from torch import is_tensor, Tensor
+from torch import as_tensor, is_tensor, Tensor
 from torch_einops_utils import z_score, masked_mean, ZScoreStats
 
-from x_ppo.values import resolve_grouped_mask
+from x_ppo.values import (
+    combine_grouped_advantages,
+    reduce_group_dim,
+    resolve_grouped_mask,
+    resolve_lane_groups
+)
 
 # helpers
 
@@ -62,15 +68,18 @@ def z_score_advantages(
     mask = None,
     normalize = False,
     return_stats = False,
-    min_std = None
+    min_std = None,
+    dim = None
 ):
     stats = None
     z_mask = mask.bool() if is_tensor(mask) else mask
+    if is_tensor(z_mask) and exists(dim) and z_mask.shape != advantages.shape:
+        z_mask = z_mask.expand_as(advantages)
 
     if normalize:
-        advantages, stats = z_score(advantages, mask = z_mask, return_stats = True)
+        advantages, stats = z_score(advantages, dim = dim, mask = z_mask, return_stats = True)
     elif return_stats or exists(min_std):
-        stats = z_score(advantages, mask = z_mask, return_only_stats = True)
+        stats = z_score(advantages, dim = dim, mask = z_mask, return_only_stats = True)
 
     # zero-variance advantages carry no policy gradient - DAPO dynamic sampling https://arxiv.org/abs/2503.14476
 
@@ -83,9 +92,10 @@ def prepare_advantages(
     mask = None,
     normalize = False,
     return_stats = False,
-    min_std = None
+    min_std = None,
+    dim = None
 ):
-    return z_score_advantages(advantages, mask, normalize, return_stats, min_std)
+    return z_score_advantages(advantages, mask, normalize, return_stats, min_std, dim = dim)
 
 def prepare_sequence_advantages(
     advantages,
@@ -163,7 +173,8 @@ def prepare_actor_inputs(
     per_action_dim = False,
     sequence_wise = False,
     min_advantage_std = None,
-    return_stats = False
+    return_stats = False,
+    group_dim = -2
 ):
     resolve = partial(resolve_action_dims, per_action_dim = per_action_dim, sequence_wise = sequence_wise)
 
@@ -188,12 +199,20 @@ def prepare_actor_inputs(
         delight_log_probs = log_ratios
         mask = seq_mask
     else:
+        # grouped advantages (ndim >= 3) normalize per group rather than jointly across reward scales
+
+        z_dim = None
+        if advantages.ndim >= 3:
+            g_dim = group_dim % advantages.ndim
+            z_dim = tuple(i for i in range(advantages.ndim) if i != g_dim)
+
         advantages, stats, skip_update = prepare_advantages(
             advantages,
             mask = mask,
             normalize = normalize_advantages,
             return_stats = return_stats,
-            min_std = min_advantage_std
+            min_std = min_advantage_std,
+            dim = z_dim
         )
 
         action_log_probs, old_action_log_probs, advantages, has_action_dim = resolve(
@@ -243,7 +262,8 @@ def ppo_actor_loss(
         per_action_dim = per_action_dim,
         sequence_wise = sequence_wise,
         min_advantage_std = min_advantage_std,
-        return_stats = return_stats
+        return_stats = return_stats,
+        group_dim = group_dim
     )
 
     log_ratios = inputs.log_ratios
@@ -281,3 +301,85 @@ def ppo_actor_loss(
         loss = loss * 0.
 
     return (loss, inputs.stats) if return_stats else loss
+
+# multi-lane actor loss - combine at 'loss' (LoNG), 'advantage' (Mysore et al.), or hybrid partitions like ((0, 1), 2, 3)
+
+def grouped_actor_loss(
+    action_log_probs: Tensor,
+    old_action_log_probs: Tensor,
+    advantages: Tensor,
+    *,
+    actor_loss_fn: Callable = ppo_actor_loss,
+    combine: str | Sequence[int | Sequence[int]] = 'loss',  # 'loss' | 'advantage' | ((0, 1), 2, 3)
+    group_dim: int = -2,
+    mask: Tensor | None = None,
+    normalize_advantages: bool = True,
+    advantage_weights: Tensor | Sequence[float] | None = None,
+    advantage_reduce: str | Callable = 'mean',
+    loss_weights: Tensor | Sequence[float] | None = None,
+    loss_reduce: str | Callable = 'mean',                   # 'mean' | 'sum' | 'max' | 'min' | 'none' | callable
+    eps: float = 1e-5,
+    **actor_loss_kwargs
+):
+    assert advantages.ndim >= 2, 'advantages must have at least 2 dimensions (including group_dim)'
+
+    g_dim = group_dim % advantages.ndim
+    num_lanes = advantages.shape[g_dim]
+    lane_groups = resolve_lane_groups(num_lanes, combine)
+    adv_lanes = advantages.movedim(g_dim, 0)
+
+    adv_w = None
+    if exists(advantage_weights):
+        adv_w = as_tensor(advantage_weights, device = adv_lanes.device, dtype = adv_lanes.dtype)
+        if adv_w.ndim != 1 or adv_w.shape[0] != num_lanes:
+            raise ValueError(f'advantage_weights must be 1D of length {num_lanes}, got shape {tuple(adv_w.shape)}')
+
+    has_lane_mask = is_tensor(mask) and mask.shape == advantages.shape
+    mask_lanes = mask.movedim(g_dim, 0) if has_lane_mask else None
+
+    return_stats = actor_loss_kwargs.get('return_stats', False)
+    lane_losses, lane_stats = [], []
+
+    for indices in lane_groups:
+        is_singleton = len(indices) == 1
+        idx = list(indices)
+
+        sub_mask = mask_lanes[idx] if has_lane_mask else mask
+        call_mask = (sub_mask[0] if is_singleton else sub_mask.any(dim = 0)) if has_lane_mask else mask
+
+        if is_singleton and not exists(adv_w):
+            lane_adv = adv_lanes[indices[0]]
+            norm_in_loss = normalize_advantages
+        else:
+            sub_adv = adv_lanes[idx]
+            comb_mask = sub_mask.bool().any(dim = -1) if (not has_lane_mask and is_tensor(sub_mask) and sub_mask.ndim > sub_adv.ndim - 1) else sub_mask
+            lane_adv = combine_grouped_advantages(
+                sub_adv,
+                weights = adv_w[idx] if exists(adv_w) else None,
+                normalize = normalize_advantages,
+                group_dim = 0,
+                mask = comb_mask,
+                reduce = advantage_reduce,
+                eps = eps
+            )
+            norm_in_loss = False
+
+        out = actor_loss_fn(
+            action_log_probs,
+            old_action_log_probs,
+            lane_adv,
+            mask = call_mask,
+            normalize_advantages = norm_in_loss,
+            **actor_loss_kwargs
+        )
+
+        if return_stats:
+            loss_i, stats_i = out
+            lane_losses.append(loss_i)
+            lane_stats.append(stats_i)
+        else:
+            lane_losses.append(out)
+
+    reduced = reduce_group_dim(torch.stack(lane_losses, dim = 0), weights = loss_weights, group_dim = 0, reduce = loss_reduce, eps = eps)
+
+    return (reduced, tuple(lane_stats)) if return_stats else reduced

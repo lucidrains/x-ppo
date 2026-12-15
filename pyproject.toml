@@ -1,6 +1,6 @@
 [project]
 name = "x-ppo"
-version = "0.1.4"
+version = "0.1.5"
 description = "PPO"
 authors = [
     { name = "Phil Wang", email = "lucidrains@gmail.com" }
@@ -47,6 +47,7 @@ examples = [
     "pandas",
     "seaborn",
     "torch-population>=0.0.4",
+    "x-evolution>=0.2.6",
 ]
 test = [
     "pytest"

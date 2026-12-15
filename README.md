@@ -185,7 +185,54 @@ critic_loss = clipped_value_loss_fn(new_values, values, gae.returns, mask = mask
 gae = calc_gae(rewards, values, masks = masks, weights = weights, group_dim = 1, return_advantages = True)
 ```
 
-`spo_actor_loss` and `improved_value_clipping_fn` are drop-in alternatives to the actor and critic losses above, and `combine_grouped_advantages` accepts a `reduce` of `'sum'`, `'max'`, `'min'` or a custom callable
+`spo_actor_loss` and `improved_value_clipping_fn` are drop-in alternatives to the actor and critic losses above, and `combine_grouped_advantages` accepts a `reduce` of `'sum'`, `'max'`, `'min'`, `'none'` or a custom callable
+
+### horizon-split & multi-lane
+
+Per-group discount horizons (`gamma`, `lam`) and flexible advantage-vs-loss lane composition - [LoNG](https://arxiv.org/abs/2612.15247) (Yang et al.)
+
+```python
+from x_ppo import calc_gae, grouped_actor_loss, clipped_value_loss_fn, ppo_actor_loss
+
+# rewards, values, terminated, truncated - (b g n) across g reward lanes with distinct horizons
+
+gae = calc_gae(
+    rewards, values, next_values = next_values,
+    terminated = terminated, truncated = truncated,
+    gamma = (0.95, 0.997),                      # per-lane discount factors
+    lam   = (0.95, 0.97),                       # per-lane GAE lambdas
+    group_dim = 1,
+    return_advantages = True
+)
+
+# swap between LoNG separate clipped losses ('loss'), pre-clip advantages ('advantage'), or hybrid lane partitions
+
+actor_loss = grouped_actor_loss(
+    action_log_probs, old_action_log_probs, gae.advantages,
+    actor_loss_fn = ppo_actor_loss,             # or spo_actor_loss / hpo_actor_loss
+    combine = 'loss',                           # 'loss' | 'advantage' | ((0, 1), 2, 3)
+    group_dim = 1,
+    mask = masks
+)
+
+# hybrid 4-lane: combine (0, 1) as advantages, keep 2 and 3 as separate clipped losses
+
+hybrid_loss = grouped_actor_loss(
+    action_log_probs, old_action_log_probs, advantages_4lane,
+    combine = ((0, 1), 2, 3),
+    advantage_weights = (0.7, 0.3, 1.0, 1.0),
+    loss_weights = (1.0, 1.0, 0.5),
+    loss_reduce = 'sum',                        # 'mean' | 'sum' | 'max' | 'min' | 'none' | callable
+    group_dim = 1,
+    mask = masks
+)
+
+# per-lane value clipping scales cleanly across short- and long-horizon critics
+
+critic_loss = clipped_value_loss_fn(new_values, values, gae.returns, clip = (0.5, 5.0), mask = masks, group_dim = 1)
+```
+
+`train_horizon_split_walker.py` is an end-to-end MuJoCo `Walker2d-v5` benchmark reproducing LoNG's one-factor horizon-split ablations.
 
 ### dagger distillation
 
@@ -613,5 +660,17 @@ Pass `return_loss_breakdown = True` for the loss components - `LossBreakdown(los
     archivePrefix = {arXiv},
     primaryClass = {cs.LG},
     url     = {https://arxiv.org/abs/2412.08021},
+}
+```
+
+```bibtex
+@misc{yang2026longlearningunifiedhumanoid,
+    title   = {LoNG: Learning Unified Humanoid Locomotion, Navigation, and Gaze},
+    author  = {Fan Yang and David Hoeller and Mitja Alge and Dylan Vogel and Julian Nubert and Nikita Rudin and Cesar Cadena and Marco Hutter},
+    year    = {2026},
+    eprint  = {2612.15247},
+    archivePrefix = {arXiv},
+    primaryClass = {cs.RO},
+    url     = {https://arxiv.org/abs/2612.15247},
 }
 ```

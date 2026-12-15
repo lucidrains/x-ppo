@@ -35,7 +35,8 @@ def hpo_actor_loss(
         per_action_dim = per_action_dim,
         sequence_wise = sequence_wise,
         min_advantage_std = min_advantage_std,
-        return_stats = return_stats
+        return_stats = return_stats,
+        group_dim = group_dim
     )
 
     log_ratios = inputs.log_ratios
