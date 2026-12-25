@@ -51,6 +51,9 @@ BWD_NEED_ADV    = 1 << 2
 def exists(val) -> bool:
     return val is not None
 
+def default(val, d):
+    return val if exists(val) else d
+
 def cast_tuple(val, length: int = 1) -> tuple:
     return val if isinstance(val, tuple) else ((val,) * length)
 

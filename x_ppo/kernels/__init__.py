@@ -5,7 +5,7 @@ from torch import Tensor
 
 from x_ppo.kernels import mps as mps_kernels
 from x_ppo.kernels import triton as triton_kernels
-from x_ppo.kernels.common import exists
+from x_ppo.kernels.common import default, exists
 from x_ppo.kernels.mps import (
     can_use_mps,
     is_mps_kernel_available,
@@ -21,14 +21,17 @@ from x_ppo.kernels.triton import (
     triton_spo_actor_loss,
 )
 
+def is_fused_kernel_available() -> bool:
+    return is_triton_kernel_available() or is_mps_kernel_available()
+
 def resolve_kernels(
-    use_fused_kernel: bool,
+    use_fused_kernel: bool | None,
     action_log_probs: Tensor,
     old_action_log_probs: Tensor,
     advantages: Tensor,
     mask: Tensor | None = None
 ):
-    if not use_fused_kernel:
+    if not default(use_fused_kernel, is_fused_kernel_available()):
         return None
 
     if exists(mask) and (not torch.is_tensor(mask) or mask.requires_grad):
@@ -47,6 +50,7 @@ def resolve_kernels(
 __all__ = [
     'can_use_mps',
     'can_use_triton',
+    'is_fused_kernel_available',
     'is_mps_kernel_available',
     'is_triton_kernel_available',
     'mps_hpo_actor_loss',

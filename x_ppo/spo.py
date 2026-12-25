@@ -31,7 +31,7 @@ def spo_actor_loss(
     min_advantage_std = None,
     return_stats = False,
     sequence_wise = False,
-    use_fused_kernel = True
+    use_fused_kernel = None
 ):
     if exists(kernels := resolve_kernels(use_fused_kernel, action_log_probs, old_action_log_probs, advantages, mask)):
         fused = kernels.spo_actor_loss(

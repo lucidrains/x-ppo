@@ -7,6 +7,7 @@ import torch
 from x_ppo import (
     grouped_actor_loss,
     hpo_actor_loss,
+    is_fused_kernel_available,
     is_mps_kernel_available,
     ppo_actor_loss,
     spo_actor_loss,
@@ -705,5 +706,40 @@ def test_mps_finite_difference_gradcheck():
                 ym = fn(lp, old_lp, m.reshape(3, 4), mask = mask, use_fused_kernel = True, **kw).item()
                 fd_a[idx] = (yp - ym) / (2. * eps_fd)
             assert torch.allclose(adv_g.grad.reshape(-1), fd_a, atol = 2e-3, rtol = 2e-2), f'FD adv mismatch {fn.__name__} {kw}'
+
+def test_mps_auto_detect_default_and_disable_toggle(monkeypatch):
+    from x_ppo.kernels import mps as mps_mod
+
+    assert is_fused_kernel_available()
+
+    calls = 0
+    orig_actor_fwd = mps_mod._mps_actor_loss_fwd
+
+    def spy_fwd(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_actor_fwd(*args, **kwargs)
+
+    monkeypatch.setattr(mps_mod, '_mps_actor_loss_fwd', spy_fwd)
+    monkeypatch.setattr(mps_mod, 'MPS_BACKEND', mps_mod.MPS_BACKEND._replace(actor_loss_fwd = spy_fwd))
+    # rebuild dispatch closures bound to patched backend
+    patched = mps_mod.make_actor_losses(mps_mod.MPS_BACKEND, 'mps')
+    monkeypatch.setattr(mps_mod, 'ppo_actor_loss', patched[0])
+    monkeypatch.setattr(mps_mod, 'spo_actor_loss', patched[1])
+    monkeypatch.setattr(mps_mod, 'hpo_actor_loss', patched[2])
+
+    dev = 'mps'
+    lp = torch.randn(8, 16, device = dev, requires_grad = True)
+    old_lp = torch.randn(8, 16, device = dev)
+    adv = torch.randn(8, 16, device = dev)
+
+    for fn in (ppo_actor_loss, spo_actor_loss, hpo_actor_loss):
+        calls = 0
+        fn(lp, old_lp, adv).mean().backward()
+        assert calls == 1, f'{fn.__name__} with default use_fused_kernel=None should auto-dispatch MPS'
+
+        calls = 0
+        fn(lp, old_lp, adv, use_fused_kernel = False).mean().backward()
+        assert calls == 0, f'{fn.__name__} with use_fused_kernel=False must bypass MPS'
 
 
