@@ -1,5 +1,6 @@
 from x_ppo.dagger_distill import DaggerDistiller, kl_loss, mse_loss, nll_loss
 from x_ppo.hpo import hpo_actor_loss
+from x_ppo.kernels import is_mps_kernel_available, is_triton_kernel_available
 from x_ppo.planning import PlanResult, uncertainty_aware_shooting
 from x_ppo.ppo import grouped_actor_loss, ppo_actor_loss
 from x_ppo.q_critic import (
@@ -39,6 +40,8 @@ __all__ = [
     'grouped_actor_loss',
     'hpo_actor_loss',
     'improved_value_clipping_fn',
+    'is_mps_kernel_available',
+    'is_triton_kernel_available',
     'kl_loss',
     'mse_loss',
     'nll_loss',

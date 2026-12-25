@@ -1,6 +1,7 @@
 import torch
 from torch_einops_utils import masked_mean
 
+from x_ppo.kernels import resolve_kernels
 from x_ppo.ppo import cast_tuple, force_fp32, prepare_actor_inputs
 from x_ppo.values import resolve_grouped_mask
 
@@ -29,8 +30,32 @@ def spo_actor_loss(
     group_dim = -2,
     min_advantage_std = None,
     return_stats = False,
-    sequence_wise = False
+    sequence_wise = False,
+    use_fused_kernel = True
 ):
+    if exists(kernels := resolve_kernels(use_fused_kernel, action_log_probs, old_action_log_probs, advantages, mask)):
+        fused = kernels.spo_actor_loss(
+            action_log_probs,
+            old_action_log_probs,
+            advantages,
+            eps_clip = eps_clip,
+            mask = mask,
+            normalize_advantages = normalize_advantages,
+            delightful = delightful,
+            delight_temp = delight_temp,
+            asymmetric = asymmetric,
+            dual_clip = dual_clip,
+            dual_clip_threshold = dual_clip_threshold,
+            log_ratio_clamp = log_ratio_clamp,
+            per_action_dim = per_action_dim,
+            group_dim = group_dim,
+            min_advantage_std = min_advantage_std,
+            return_stats = return_stats,
+            sequence_wise = sequence_wise
+        )
+        if exists(fused):
+            return fused
+
     mask = resolve_grouped_mask(advantages, action_log_probs, mask, group_dim)
 
     inputs = prepare_actor_inputs(
